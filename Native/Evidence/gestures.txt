@@ -1,0 +1,37 @@
+initial (1280.0, 789.0) 2.0 0
+move (1280.0, 789.0) 2.0 0
+move (1280.0, 789.0) 2.0 0
+move (1280.0, 789.0) 2.0 0
+move (1280.0, 789.0) 2.0 0
+move 1110.0 300.0 0.0
+resize (1280.0, 789.0) 2.0 0
+resize (1280.0, 789.0) 2.0 0
+resize (1280.0, 789.0) 2.0 0
+resize (1280.0, 789.0) 2.0 0
+resize 1166.0377358490566 412.07547169811323 0.0
+rotate (1280.0, 789.0) 2.0 0
+rotate (1280.0, 789.0) 2.0 0
+rotate (1280.0, 789.0) 2.0 0
+rotate (1280.0, 789.0) 2.0 0
+rotate 1166.0377358490566 412.07547169811323 54.27381956602633
+result (1280.0, 789.0) 2.0 0
+preview (1280.0, 789.0) 2.0 0
+PASS
+       16.06 real         3.18 user         0.42 sys
+           246038528  maximum resident set size
+                   0  average shared memory size
+                   0  average unshared data size
+                   0  average unshared stack size
+               62684  page reclaims
+                  99  page faults
+                   0  swaps
+                   0  block input operations
+                   0  block output operations
+                   0  messages sent
+                   0  messages received
+                   0  signals received
+                  10  voluntary context switches
+                9467  involuntary context switches
+         16946228914  instructions retired
+          6967510714  cycles elapsed
+           285656312  peak memory footprint

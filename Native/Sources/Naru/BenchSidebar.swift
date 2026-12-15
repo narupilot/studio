@@ -1,0 +1,128 @@
+import SwiftUI
+
+struct BenchSidebar: View {
+    @Bindable var model: BenchModel
+    var sendToStudio: (String) -> Void
+    @State private var expanded: Set<String> = ["carState", "controlsState"]
+    private var filtered: [BenchSignal] {
+        let q = model.search.trimmingCharacters(in: .whitespacesAndNewlines)
+        return BenchSignal.all.filter { q.isEmpty || "\($0.path) \($0.title) \($0.unit)".localizedCaseInsensitiveContains(q) }
+    }
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Label("신호 탐색기", systemImage: "sidebar.left").font(.headline)
+            TextField("신호 검색", text: $model.search).textFieldStyle(.roundedBorder)
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 10) {
+                    if model.search.isEmpty {
+                        signalSection("즐겨찾기", paths: model.favorites, icon: "star")
+                        signalSection("최근 사용", paths: model.recent, icon: "clock")
+                    }
+                    ForEach(Array(Set(filtered.map(\.group))).sorted(), id: \.self) { group in
+                        DisclosureGroup(isExpanded: Binding(
+                            get: { !model.search.isEmpty || expanded.contains(group) },
+                            set: { value in
+                                if value { expanded.insert(group) } else { expanded.remove(group) }
+                            }
+                        )) {
+                            ForEach(filtered.filter { $0.group == group }) { signal in row(signal) }
+                        } label: {
+                            Label(group, systemImage: "folder").font(.system(size: 12, weight: .semibold))
+                        }
+                    }
+                    if filtered.isEmpty { Text("검색 결과가 없습니다.").font(.caption).foregroundStyle(.secondary) }
+                }
+            }
+        }
+        .padding(12)
+    }
+    @ViewBuilder private func signalSection(_ title: String, paths: [String], icon: String) -> some View {
+        if !paths.isEmpty {
+            DisclosureGroup {
+                ForEach(paths, id: \.self) { path in
+                    if let s = BenchSignal.all.first(where: { $0.path == path }) { row(s) }
+                }
+            } label: { Label(title, systemImage: icon).font(.system(size: 12, weight: .semibold)) }
+        }
+    }
+    private func row(_ signal: BenchSignal) -> some View {
+        HStack(spacing: 6) {
+            VStack(alignment: .leading, spacing: 3) {
+                Text(signal.title).font(.system(size: 12, weight: .medium))
+                Text(signal.path).font(.system(size: 10, design: .monospaced)).foregroundStyle(.secondary).lineLimit(1)
+                Text("숫자 · \(signal.unit) · 사용 가능").font(.system(size: 10)).foregroundStyle(.secondary)
+            }
+            Spacer(minLength: 0)
+            Button { model.addSignal(signal.path) } label: {
+                Image(systemName: "plus.circle")
+            }.help("그래프에 추가")
+            Button { model.favorite(signal.path) } label: {
+                Image(systemName: model.favorites.contains(signal.path) ? "star.fill" : "star")
+            }.help("즐겨찾기")
+        }
+        .padding(.vertical, 5)
+        .buttonStyle(.plain)
+        .contentShape(Rectangle())
+        .onDrag { NSItemProvider(object: ("bench-signal:" + signal.path) as NSString) }
+        .onTapGesture(count: 2) { model.addSignal(signal.path) }
+        .contextMenu {
+            Button("그래프에 추가") { model.addSignal(signal.path) }
+            Button("새 그래프에 추가") { model.add(.graph, path: signal.path) }
+            Button("스튜디오에 추가") { sendToStudio(signal.path) }
+            Button("즐겨찾기 변경") { model.favorite(signal.path) }
+        }
+    }
+}
+
+struct BenchInspector: View {
+    @Bindable var model: BenchModel
+    private var panel: BenchPanel? { model.selected.flatMap { model.panels[$0] } }
+    private func binding<T>(_ key: WritableKeyPath<BenchPanel, T>, fallback: T) -> Binding<T> {
+        Binding(get: { panel?[keyPath: key] ?? fallback }, set: { value in
+            guard let id = model.selected else { return }
+            model.panels[id]?[keyPath: key] = value
+        })
+    }
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Label("패널 설정", systemImage: "slider.horizontal.3").font(.headline)
+            if let panel {
+                Text(panel.kind.title).font(.system(size: 13, weight: .semibold))
+                switch panel.kind {
+                case .camera:
+                    Picker("카메라", selection: binding(\.source, fallback: "Road")) {
+                        ForEach(["Road", "Wide", "Driver","QCamera"], id: \.self) { Text($0).tag($0) }
+                    }
+                    Picker("카메라 상태", selection: binding(\.cameraState, fallback: .live)) {
+                        ForEach(BenchCameraState.allCases, id: \.self) { state in Text(state.title).tag(state) }
+                    }
+                    Toggle("실제 픽셀",isOn:Binding(get:{panel.pixels == true},set:{value in
+                        if let id=model.selected {model.panels[id]?.pixels=value;model.panels[id]?.zoom=1}
+                    }))
+                    Toggle("화면 채우기", isOn: binding(\.fill, fallback: false)).disabled(panel.pixels == true)
+                    Text("확대율 \(panel.zoom, specifier: "%.1f")×").font(.caption)
+                    Slider(value: binding(\.zoom, fallback: 1), in: 1...4, step: 0.1)
+                case .graph:
+                    Text("표시 신호").font(.caption).foregroundStyle(.secondary)
+                    ForEach(panel.paths, id: \.self) { path in
+                        HStack {
+                            Text(path).font(.system(size: 10, design: .monospaced))
+                            Spacer()
+                            Button {
+                                if let id = model.selected { model.panels[id]?.paths.removeAll { $0 == path } }
+                            } label: { Image(systemName: "minus.circle") }.buttonStyle(.plain)
+                        }
+                    }
+                case .map:
+                    Text("재생 위치에 맞춰 경로를 표시합니다.").font(.caption).foregroundStyle(.secondary)
+                }
+                Divider()
+                Button(model.maximized == nil ? "패널 최대화" : "패널 복원") { model.maximize() }
+                Button("패널 복제") { if let id = model.selected { model.duplicate(id) } }
+                Button("패널 제거", role: .destructive) { if let id = model.selected { model.remove(id) } }
+            } else { Text("패널을 선택하세요.").foregroundStyle(.secondary) }
+            Spacer(minLength: 0)
+        }
+        .padding(12)
+    }
+}

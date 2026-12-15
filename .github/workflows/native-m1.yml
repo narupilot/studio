@@ -1,0 +1,71 @@
+name: naru studio
+on:
+  push:
+    branches: ['**']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  native:
+    runs-on: macos-26
+    timeout-minutes: 25
+    defaults:
+      run:
+        working-directory: Native
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Toolchain and API availability
+        run: |
+          xcodebuild -version
+          swift --version
+          swiftc -target arm64-apple-macosx26.0 -typecheck GlassProbe.swift
+      - run: swift test
+      - name: Package and verify
+        run: |
+          bash bundle.sh
+          cd dist
+          shasum -a 256 naru-studio-M1.zip > SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: naru-arm64
+          path: |
+            Native/dist/naru-studio-M1.zip
+            Native/dist/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 3
+          overwrite: true
+
+  preview:
+    if: github.event_name == 'push' && github.repository == 'narupilot/studio' && (github.ref == 'refs/heads/codex/naru-studio-m1' || github.ref == 'refs/heads/main')
+    needs: native
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: naru-arm64
+      - name: Verify and publish preview
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          sha256sum -c SHA256SUMS
+          tag="m1-preview-${GITHUB_RUN_ID}"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            test "$(gh api "repos/$GH_REPO/git/ref/tags/$tag" --jq .object.sha)" = "$GITHUB_SHA"
+            gh release view "$tag" --json assets --jq '.assets[].name' | grep -Fx naru-studio-M1.zip
+            gh release view "$tag" --json assets --jq '.assets[].name' | grep -Fx SHA256SUMS
+            exit 0
+          fi
+          gh release create "$tag" naru-studio-M1.zip SHA256SUMS \
+            --target "$GITHUB_SHA" --prerelease --latest=false \
+            --title "naru studio M1 · Preview ${GITHUB_RUN_NUMBER}" \
+            --notes "Apple Silicon · macOS 26+. Synthetic driving data and simulated jobs. Ad hoc signed, not notarized. Commit $GITHUB_SHA."

@@ -1,0 +1,5 @@
+.build/
+.swift-cache/
+dist/
+Review/
+.DS_Store
