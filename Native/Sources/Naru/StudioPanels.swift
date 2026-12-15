@@ -3,6 +3,7 @@ import UniformTypeIdentifiers
 
 struct StudioLayers: View {
     @Bindable var model: StudioModel
+    var clock: RouteClock
     @State private var renaming: UUID?
     @State private var draft = ""
     @State private var dropTarget: UUID?
@@ -30,10 +31,18 @@ struct StudioLayers: View {
                     Button("텍스트 추가") { model.addElement("텍스트") }
                     Button("도형 추가") { model.addElement("도형") }
                     Divider()
-                    Button("속도 추가") { model.addSignal("carState.vEgo") }
-                    Button("가속도 추가") { model.addSignal("carState.aEgo") }
-                    Button("조향각 추가") { model.addSignal("carState.steeringAngleDeg") }
-                    Button("목표 속도 추가") { model.addSignal("controlsState.targetSpeed") }
+                    if let drive = clock.drive {
+                        Menu("주행 신호 추가") {
+                            ForEach(drive.paths, id: \.self) { path in
+                                Button(path) { model.addSignal(path) }
+                            }
+                        }
+                    } else {
+                        Button("속도 추가") { model.addSignal("carState.vEgo") }
+                        Button("가속도 추가") { model.addSignal("carState.aEgo") }
+                        Button("조향각 추가") { model.addSignal("carState.steeringAngleDeg") }
+                        Button("목표 속도 추가") { model.addSignal("controlsState.targetSpeed") }
+                    }
                 } label: { Image(systemName: "plus") }
                 Spacer()
                 Button { model.groupSelection() } label: { Image(systemName: "square.stack.3d.up") }.help("그룹화")
@@ -92,6 +101,7 @@ struct StudioLayers: View {
 
 struct StudioInspector: View {
     @Bindable var model: StudioModel
+    var clock: RouteClock
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack {
@@ -113,7 +123,7 @@ struct StudioInspector: View {
                             Slider(value:option(item,\.cropZoom,1),in:1...4){Text("크롭")}
                         } else if item.kind != "텍스트" && item.kind != "도형" {
                             Picker("신호", selection: binding(item.id, \.path, item.path)) {
-                                ForEach(signalPaths + (signalPaths.contains(item.path) ? [] : [item.path]), id: \.self) { path in
+                                ForEach(availablePaths + (availablePaths.contains(item.path) ? [] : [item.path]), id: \.self) { path in
                                     Text(signalName(path)).tag(path)
                                 }
                             }
@@ -219,6 +229,7 @@ struct StudioInspector: View {
             }.font(.caption).disabled(model.selection.count < 3)
         }
     }
+    private var availablePaths: [String] { clock.drive?.paths ?? signalPaths }
     private let signalPaths = ["carState.vEgo", "carState.aEgo", "carState.steeringAngleDeg", "controlsState.targetSpeed", "route.distance", "route.time"]
     private func signalName(_ path: String) -> String {
         switch path {

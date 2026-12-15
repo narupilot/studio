@@ -71,6 +71,7 @@ struct RouteMarker: Identifiable, Equatable {
         set { setViewport(newValue) }
     }
     var analysis: ClosedRange<Double> = 180...275
+    var drive:DriveData?
     var videoIssue:String?
     var gpsMissing=false
     var comparison = false
@@ -160,7 +161,16 @@ struct RouteMarker: Identifiable, Equatable {
 
     func step(_ frames: Int) {
         pause()
-        seek(time + Double(frames) / Self.fps)
+        if let drive {
+            let times=drive.media.times
+            guard !times.isEmpty else{return}
+            var lo=0,hi=times.count
+            while lo<hi {
+                let mid=(lo+hi)/2
+                if times[mid] < time-0.000001 || (frames>0 && times[mid]<=time+0.000001){lo=mid+1}else{hi=mid}
+            }
+            seek(times[max(0,min(times.count-1,lo+frames-(frames>0 ? 1 : 0)))])
+        } else {seek(time + Double(frames) / Self.fps)}
     }
 
     func mark() {

@@ -1,4 +1,6 @@
 # naru studio
+> **현재 제품** · [Native 빌드와 사용법](Native/README.md) · [검증 보고서](Native/ProductChecks.md). 아래 루트 패키지 문서는 기존 연구 기록입니다.
+
 
 comma 기기의 주행 데이터를 수집·관리·분석·시각화하고, 사용자가 구성한 영상 캔버스를 결정론적으로 내보내기 위한 네이티브 macOS 워크스테이션입니다.
 

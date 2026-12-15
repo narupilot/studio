@@ -2,11 +2,12 @@ import SwiftUI
 
 struct BenchSidebar: View {
     @Bindable var model: BenchModel
+    var clock: RouteClock
     var sendToStudio: (String) -> Void
     @State private var expanded: Set<String> = ["carState", "controlsState"]
     private var filtered: [BenchSignal] {
         let q = model.search.trimmingCharacters(in: .whitespacesAndNewlines)
-        return BenchSignal.all.filter { q.isEmpty || "\($0.path) \($0.title) \($0.unit)".localizedCaseInsensitiveContains(q) }
+        return BenchSignal.available(clock).filter { q.isEmpty || "\($0.path) \($0.title) \($0.unit)".localizedCaseInsensitiveContains(q) }
     }
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -40,7 +41,7 @@ struct BenchSidebar: View {
         if !paths.isEmpty {
             DisclosureGroup {
                 ForEach(paths, id: \.self) { path in
-                    if let s = BenchSignal.all.first(where: { $0.path == path }) { row(s) }
+                    if let s = BenchSignal.available(clock).first(where: { $0.path == path }) { row(s) }
                 }
             } label: { Label(title, systemImage: icon).font(.system(size: 12, weight: .semibold)) }
         }
@@ -76,6 +77,7 @@ struct BenchSidebar: View {
 
 struct BenchInspector: View {
     @Bindable var model: BenchModel
+    var clock: RouteClock
     private var panel: BenchPanel? { model.selected.flatMap { model.panels[$0] } }
     private func binding<T>(_ key: WritableKeyPath<BenchPanel, T>, fallback: T) -> Binding<T> {
         Binding(get: { panel?[keyPath: key] ?? fallback }, set: { value in
@@ -93,8 +95,15 @@ struct BenchInspector: View {
                     Picker("카메라", selection: binding(\.source, fallback: "Road")) {
                         ForEach(["Road", "Wide", "Driver","QCamera"], id: \.self) { Text($0).tag($0) }
                     }
-                    Picker("카메라 상태", selection: binding(\.cameraState, fallback: .live)) {
-                        ForEach(BenchCameraState.allCases, id: \.self) { state in Text(state.title).tag(state) }
+                    if clock.drive == nil {
+                        Picker("카메라 상태", selection: binding(\.cameraState, fallback: .live)) {
+                            ForEach(BenchCameraState.allCases, id: \.self) { state in Text(state.title).tag(state) }
+                        }
+                    }
+                    if clock.drive != nil {
+                        Toggle("openpilot 상태 HUD", isOn: Binding(get: { panel.statusHUD == true }, set: { value in
+                            if let id = model.selected { model.panels[id]?.statusHUD = value }
+                        }))
                     }
                     Toggle("실제 픽셀",isOn:Binding(get:{panel.pixels == true},set:{value in
                         if let id=model.selected {model.panels[id]?.pixels=value;model.panels[id]?.zoom=1}
@@ -115,6 +124,11 @@ struct BenchInspector: View {
                     }
                 case .map:
                     Text("재생 위치에 맞춰 경로를 표시합니다.").font(.caption).foregroundStyle(.secondary)
+                case .prediction:
+                    Text("modelV2 · 차량 기준 평면").font(.headline)
+                    Text("전방 거리와 횡방향 위치를 미터 단위로 표시합니다. 영상 투영 보정은 적용하지 않습니다.")
+                case .can:
+                    Text("원시 CAN 및 송신 프레임을 검색하고 시간으로 이동합니다.").font(.caption).foregroundStyle(.secondary)
                 }
                 Divider()
                 Button(model.maximized == nil ? "패널 최대화" : "패널 복원") { model.maximize() }

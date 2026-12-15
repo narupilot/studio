@@ -129,7 +129,7 @@ private struct BenchPanelView: View {
                 Group {
                     switch panel.kind {
                     case .camera:
-                        if panel.cameraState != .live {
+                        if clock.drive == nil && panel.cameraState != .live {
                             ContentUnavailableView(panel.cameraState.title, systemImage: panel.cameraState.icon,
                                 description: Text("패널 설정에서 카메라 상태를 변경하세요."))
                         } else if ["Road", "Wide", "Driver","QCamera"].contains(panel.source) {
@@ -138,13 +138,13 @@ private struct BenchPanelView: View {
                             ContentUnavailableView("카메라 연결 오류", systemImage: "video.slash", description: Text("패널 설정에서 카메라를 다시 선택하세요."))
                         }
                     case .graph:
-                        let available = panel.paths.filter { path in BenchSignal.all.contains { $0.path == path } }
+                        let available = panel.paths.filter { path in BenchSignal.available(clock).contains { $0.path == path } }
                         if available.isEmpty {
                             ContentUnavailableView("신호 없음", systemImage: "waveform.path.ecg", description: Text("신호 탐색기에서 신호를 추가하세요."))
                         } else {
                             SignalPlot(clock: clock, paths: available)
                                 .overlay(alignment: .bottomTrailing) {
-                                    if available.allSatisfy({ sample($0, at: clock.time) == nil }) {
+                                    if available.allSatisfy({ plotValue($0, clock: clock, at: clock.time) == nil }) {
                                         Label("현재 위치에 샘플 없음", systemImage: "exclamationmark.circle")
                                             .font(.caption).padding(6)
                                             .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 5))
@@ -152,6 +152,9 @@ private struct BenchPanelView: View {
                                     }
                                 }
                         }
+                    case .prediction: PredictionPanel(clock:clock)
+                    case .can:
+                        BenchCANPanel(clock: clock)
                     case .map:
                         if clock.gpsMissing {ContentUnavailableView("GPS 없음",systemImage:"location.slash")}
                         else {RouteMap(clock:clock)}
@@ -182,7 +185,7 @@ private struct BenchPanelView: View {
                     }
                 }.allowsHitTesting(false)
             }
-            .onDrop(of: [UTType.text], delegate: BenchDrop(model: model, target: id, size: geometry.size, edge: $edge))
+            .onDrop(of: [UTType.text], delegate: BenchDrop(model: model, clock: clock, target: id, size: geometry.size, edge: $edge))
         }
         }
     }
@@ -190,6 +193,7 @@ private struct BenchPanelView: View {
 
 private struct BenchDrop: DropDelegate {
     var model: BenchModel
+    var clock: RouteClock
     var target: UUID
     var size: CGSize?
     @Binding var edge: BenchEdge?
@@ -212,7 +216,7 @@ private struct BenchDrop: DropDelegate {
                     model.dock(id, onto: target, edge: chosen)
                 } else if value.hasPrefix("bench-signal:") {
                     let path = String(value.dropFirst(13))
-                    if BenchSignal.all.contains(where: { $0.path == path }) { model.addSignal(path, to: target) }
+                    if BenchSignal.available(clock).contains(where: { $0.path == path }) { model.addSignal(path, to: target) }
                 }
             }
         }
@@ -234,9 +238,14 @@ private struct BenchCamera: View {
             let h = base * 9 * panel.zoom
             ZStack {
                 Color.black
-                SyntheticCamera(clock: clock, source: panel.source)
+                PlaybackCamera(clock: clock, source: panel.source)
                     .frame(width: w, height: h)
                     .position(x: geo.size.width / 2 + panel.panX, y: geo.size.height / 2 + panel.panY)
+                if panel.statusHUD == true, let drive = clock.drive {
+                    BenchStatusHUD(clock: clock, drive: drive)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                        .padding(8).allowsHitTesting(false)
+                }
             }
             .clipped().contentShape(Rectangle())
             .gesture(DragGesture().onChanged { value in

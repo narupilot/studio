@@ -1,7 +1,7 @@
 import SwiftUI
 import Observation
 
-struct StudioItem: Identifiable, Codable, Equatable {
+struct StudioItem: Identifiable, Codable, Equatable, Sendable {
     var id = UUID()
     var name: String
     var path: String
@@ -120,7 +120,7 @@ enum StudioGeometry {
         } else {
             items = [
                 StudioItem(name: "속도", path: "carState.vEgo", x: 260, y: 900, width: 360, height: 150),
-                StudioItem(name: "주행 거리", path: "route.distance", x: 1550, y: 920, width: 430, height: 110)
+                StudioItem(name: "가속도", path: "carState.aEgo", x: 1550, y: 920, width: 430, height: 110)
             ]
         }
     }
@@ -147,6 +147,20 @@ enum StudioGeometry {
     func redo() {
         guard let next = future.popLast() else { return }
         past.append(items); items = next; selection.formIntersection(Set(items.map(\.id))); saved = false
+    }
+    func applyTemplate(_ data:Data) throws {
+        let doc=try JSONDecoder().decode(StudioDocument.self,from:data)
+        guard doc.items.count<=2000,Set(doc.items.map{$0.id}).count==doc.items.count,
+              doc.items.allSatisfy({ i in
+                  abs(i.x)<=100000 && abs(i.y)<=100000 && abs(i.rotation)<=100000 &&
+                  (1...32768).contains(i.width) && (1...32768).contains(i.height) &&
+                  (0...1).contains(i.opacity) && (0...1).contains(i.anchorX) && (0...1).contains(i.anchorY) &&
+                  (1...1024).contains(i.fontSize) && (0...8).contains(i.decimals ?? 0) &&
+                  (1...100).contains(i.cropZoom ?? 1) && (0.01...86400).contains(i.traceSeconds ?? 10)
+              }) else {throw DriveFailure("중복 레이어 또는 지원하지 않는 템플릿 크기입니다.")}
+        checkpoint()
+        selection=[]
+        items=doc.items
     }
     func save() {
         do {

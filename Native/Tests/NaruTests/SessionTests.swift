@@ -27,18 +27,36 @@ import Foundation
         #expect(sample("carState.vEgo",at:235)==nil)
         #expect(sample("carState.steeringAngleDeg",at:235) != nil)
     }
+    @Test func templateSafety() throws {
+        let editor=StudioModel()
+        let original=editor.items
+        let item=StudioItem(name:"Example",path:"carState.vEgo")
+        let encode=JSONEncoder()
+        let duplicate=try encode.encode(StudioDocument(items:[item,item]))
+        #expect(throws:DriveFailure.self){try editor.applyTemplate(duplicate)}
+        #expect(editor.items==original)
+        try editor.applyTemplate(encode.encode(StudioDocument(items:[item])))
+        #expect(editor.items==[item])
+        editor.undo()
+        #expect(editor.items==original)
+    }
     @Test func cancelAndRetry() async {
         var results=0
-        let trial=Trial("fixture","result"){results+=1}
-        trial.run(fail:false)
+        var attempts=0
+        let trial=StudioJob("fixture"){ _ in
+            attempts+=1
+            if attempts==1 {throw CocoaError(.fileWriteNoPermission)}
+            results+=1
+        }
+        trial.run()
         trial.task?.cancel()
         await trial.task?.value
         #expect(results==0 && trial.state=="취소됨")
-        trial.run(fail:true)
+        trial.run()
         await trial.task?.value
         #expect(results==0 && trial.state.contains("실패"))
-        trial.run(fail:false)
-        trial.run(fail:false)
+        trial.run()
+        trial.run()
         await trial.task?.value
         #expect(results==1 && trial.state=="완료")
     }

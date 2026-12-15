@@ -458,6 +458,9 @@ private struct TrackTimelineLane: View {
             Color.primary.opacity(0.018)
             TimelineGrid(axis: axis)
             if !hidden && !collapsed && !(track == .video && clock.videoIssue != nil) && !(track == .position && clock.gpsMissing) {
+                if let drive=clock.drive {
+                    RealTrack(drive:drive,track:track,axis:axis,color:TimelineInk.color(track))
+                } else {
                 Canvas { context, size in
                     let color = TimelineInk.color(track)
                     let height = size.height
@@ -531,6 +534,7 @@ private struct TrackTimelineLane: View {
                         }
                     }
                 }
+            }
             }
             if !hidden && !collapsed {
                 if track == .video, let issue = clock.videoIssue {

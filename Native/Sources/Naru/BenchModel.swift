@@ -2,9 +2,9 @@ import SwiftUI
 import Observation
 
 enum BenchKind: String, Codable, CaseIterable {
-    case camera, graph, map
-    var title: String { switch self { case .camera: return "카메라"; case .graph: return "신호 그래프"; case .map: return "경로 지도" } }
-    var icon: String { switch self { case .camera: return "video"; case .graph: return "waveform.path.ecg"; case .map: return "map" } }
+    case camera, graph, map, can, prediction
+    var title: String { switch self { case .camera: return "카메라"; case .graph: return "신호 그래프"; case .map: return "경로 지도"; case .can: return "CAN 프레임"; case .prediction: return "모델 경로" } }
+    var icon: String { switch self { case .camera: return "video"; case .graph: return "waveform.path.ecg"; case .map: return "map"; case .can: return "list.bullet.rectangle"; case .prediction: return "point.topleft.down.curvedto.point.bottomright.up" } }
 }
 
 enum BenchCameraState: String, Codable, CaseIterable {
@@ -35,6 +35,7 @@ struct BenchPanel: Codable, Identifiable {
     var cameraState: BenchCameraState = .live
     var paths: [String] = []
     var fill = false
+    var statusHUD: Bool?
     var pixels:Bool?
     var zoom = 1.0
     var panX = 0.0
@@ -54,6 +55,7 @@ indirect enum BenchNode: Codable {
             switch panels[id]?.kind {
             case .graph: return CGSize(width: 280, height: 190)
             case .map: return CGSize(width: 220, height: 165)
+            case .prediction, .can: return CGSize(width: 280, height: 190)
             default: return CGSize(width: 220, height: 155)
             }
         case .split(_, let vertical, _, let a, let b):
@@ -131,6 +133,14 @@ struct BenchSnapshot: Codable {
         }
         selected = root.ids.first
     }
+    func useDrive(_ drive: DriveData) {
+        let paths = drive.paths
+        guard let first = paths.first else { return }
+        for id in Array(panels.keys) where panels[id]?.kind == .graph {
+            let existing = panels[id]?.paths.filter { paths.contains($0) } ?? []
+            panels[id]?.paths = existing.isEmpty ? [first] : existing
+        }
+    }
     func save() {
         if let data = try? JSONEncoder().encode(BenchSnapshot(root: root, panels: panels)) {
             defaults.set(data, forKey: "bench.saved"); notice = "작업 공간을 저장했습니다."
@@ -196,6 +206,15 @@ struct BenchSignal: Identifiable {
     let unit: String
     let group: String
     var id: String { path }
+    @MainActor static func available(_ clock: RouteClock) -> [Self] {
+        guard let drive = clock.drive else { return all }
+        return drive.paths.map { path in
+            let parts = path.components(separatedBy: ".")
+            let known = all.first { $0.path == path }
+            return Self(path: path, title: known?.title ?? parts.last ?? path,
+                        unit: drive.unit(path), group: parts.count > 1 ? parts[0] : "기타")
+        }
+    }
     static let all = [
         Self(path: "carState.vEgo", title: "차량 속도", unit: "km/h", group: "carState"),
         Self(path: "carState.steeringAngleDeg", title: "조향각", unit: "°", group: "carState"),

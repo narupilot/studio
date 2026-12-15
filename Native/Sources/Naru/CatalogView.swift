@@ -1,10 +1,45 @@
 import SwiftUI
 import AppKit
 import UniformTypeIdentifiers
+import AVFoundation
 
 struct CatalogThumbnail: View {
     let id: Int
+    var url: URL? = nil
+    var live = false
+    @State private var preview: NSImage?
+    private static let cache = NSCache<NSURL, NSImage>()
     var body: some View {
+        Group {
+            if live {
+                ZStack {
+                    Color(nsColor: .controlBackgroundColor)
+                    if let preview {
+                        Image(nsImage: preview).resizable().scaledToFill()
+                    } else {
+                        Image(systemName: "film").foregroundStyle(.secondary)
+                    }
+                }
+                .aspectRatio(16/9, contentMode: .fit)
+                .clipShape(RoundedRectangle(cornerRadius: 4))
+                .task(id: url) {
+                    preview = nil
+                    guard let url else { return }
+                    if let image = Self.cache.object(forKey: url as NSURL) { preview = image; return }
+                    let generator = AVAssetImageGenerator(asset: AVURLAsset(url: url))
+                    generator.appliesPreferredTrackTransform = true
+                    generator.maximumSize = CGSize(width: 480, height: 270)
+                    if let result = try? await generator.image(at: .zero), !Task.isCancelled {
+                        let image = NSImage(cgImage: result.image, size: .zero)
+                        Self.cache.setObject(image, forKey: url as NSURL)
+                        preview = image
+                    }
+                }
+            } else { illustration }
+        }
+        .accessibilityHidden(true)
+    }
+    private var illustration: some View {
         Canvas { ctx, size in
             let w = size.width, h = size.height
             let palettes: [(Color, Color)] = [
@@ -181,7 +216,7 @@ struct CatalogView: View {
                     switch col {
                     case .name:
                         HStack(spacing: 8) {
-                            CatalogThumbnail(id: id).frame(width: max(38, model.rowHeight * 0.92))
+                            CatalogThumbnail(id: id, url: model.videoURL(id), live: model.isLive).frame(width: max(38, model.rowHeight * 0.92))
                             Text(model.name(id)).lineLimit(1).truncationMode(.middle)
                             if model.records[id]?.protected == true { Image(systemName: "lock.fill").font(.caption2) }
                         }
@@ -222,7 +257,7 @@ struct CatalogView: View {
                     LazyVGrid(columns: [GridItem(.adaptive(minimum: 170), spacing: 14)], spacing: 14) {
                         ForEach(group.ids, id: \.self) { id in
                     VStack(alignment: .leading, spacing: 6) {
-                        CatalogThumbnail(id: id)
+                        CatalogThumbnail(id: id, url: model.videoURL(id), live: model.isLive)
                             .overlay(alignment: .bottomTrailing) {
                                 Text(model.durationText(id)).font(.caption2.monospacedDigit()).padding(4)
                                     .background(.black.opacity(0.65), in: RoundedRectangle(cornerRadius: 3))
@@ -275,7 +310,7 @@ struct CatalogView: View {
         Button("태그 편집…") { request = CatalogRequest(action: .tags, ids: ids) }
         Button("모음에 추가…") { request = CatalogRequest(action: .collection, ids: ids) }
         Button("정보 보기…") { request = CatalogRequest(action: .info, ids: ids) }
-        Button("색인 생성") { index(ids) }
+        Button("원본 무결성 검증") { index(ids) }
         Button("주행 비교…") { request = CatalogRequest(action: .compare, ids: ids) }.disabled(ids.count < 2)
         Divider()
         Button(ids.allSatisfy { model.records[$0]?.protected == true } ? "보호 해제" : "보호 설정") {

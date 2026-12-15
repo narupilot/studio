@@ -58,6 +58,48 @@ func signalUnit(_ path: String) -> String {
     }
 }
 
+/// All on-screen reads use the imported drive whenever one is present.
+@MainActor func plotValue(_ path: String, clock: RouteClock, at time: Double) -> Double? {
+    if let drive = clock.drive { return drive.value(path, at: time) }
+    return sample(path, at: time)
+}
+
+@MainActor func plotUnit(_ path: String, clock: RouteClock) -> String {
+    if let drive = clock.drive { return drive.unit(path) }
+    return signalUnit(path)
+}
+
+private struct PlotDatum {
+    let t: Double
+    let value: Double
+}
+
+@MainActor private func plotData(_ path: String, clock: RouteClock, range: ClosedRange<Double>, comparison: Bool = false) -> [PlotDatum] {
+    if let drive = clock.drive {
+        let source: DriveData
+        if comparison {
+            guard let other = drive.comparison else { return [] }
+            source = other
+        } else { source = drive }
+        return source.series(path, in: range, pixels: 700).map { PlotDatum(t: $0.t, value: $0.value) }
+    }
+    let step = max(cadence(path), (range.upperBound - range.lowerBound) / 700)
+    var result: [PlotDatum] = []
+    var t = range.lowerBound
+    while t <= range.upperBound {
+        let v = comparison ? comparisonSample(path, at: t) : sample(path, at: t)
+        if let v { result.append(PlotDatum(t: t, value: v)) }
+        t += step
+    }
+    return result
+}
+
+private func plotGapThreshold(_ points: [PlotDatum], span: Double) -> Double {
+    let deltas = zip(points, points.dropFirst()).map { $1.t - $0.t }.filter { $0 > 0 }.sorted()
+    let median = deltas.isEmpty ? 0 : deltas[deltas.count / 2]
+    return max(0.05, median * 5, span / 700 * 8)
+}
+
 private func signalColor(_ index: Int) -> Color {
     let colors: [Color] = [.cyan, .orange, .purple, .green, .pink]
     return colors[index % colors.count]
@@ -81,6 +123,7 @@ struct SignalPlot: View {
     @State private var dragRange: ClosedRange<Double>?
     @State private var selected = 0
     @State private var showAxisSettings = false
+    @State private var showAnalysis = false
 
     private var range: ClosedRange<Double> { linked ? clock.viewport : localRange }
     private var primary: String { paths.indices.contains(selected) ? paths[selected] : (paths.first ?? "") }
@@ -108,12 +151,12 @@ struct SignalPlot: View {
         }
         var lo = Double.infinity
         var hi = -Double.infinity
-        let step = max(cadence(path), (range.upperBound - range.lowerBound) / 350)
-        var t = range.lowerBound
-        while t <= range.upperBound {
-            if let v = sample(path, at: t) { lo = min(lo, v); hi = max(hi, v) }
-            if clock.comparison, let v = comparisonSample(path, at: t) { lo = min(lo, v); hi = max(hi, v) }
-            t += step
+        let points = plotData(path, clock: clock, range: range)
+        for p in points where p.value.isFinite { lo = min(lo, p.value); hi = max(hi, p.value) }
+        if clock.comparison {
+            for p in plotData(path, clock: clock, range: range, comparison: true) where p.value.isFinite {
+                lo = min(lo, p.value); hi = max(hi, p.value)
+            }
         }
         if !lo.isFinite || !hi.isFinite { return 0...1 }
         let pad = max((hi - lo) * 0.12, 0.1)
@@ -168,31 +211,21 @@ struct SignalPlot: View {
         }
         for (index, path) in paths.enumerated() {
             let limit = bounds(path)
-            let step = max(cadence(path), (range.upperBound - range.lowerBound) / max(200, Double(width) * 1.5))
-            var line = Path()
-            var connected = false
-            var t = range.lowerBound
-            while t <= range.upperBound {
-                if let value = sample(path, at: t) {
-                    let point = CGPoint(x: x(t), y: y(value, limit))
-                    if connected { line.addLine(to: point) } else { line.move(to: point); connected = true }
-                } else { connected = false }
-                t += step
-            }
-            clipped.stroke(line, with: .color(signalColor(index)), style: StrokeStyle(lineWidth: index == selected ? 2 : 1.5, lineCap: .round, lineJoin: .round))
-            if clock.comparison {
-                var compare = Path()
-                var joined = false
-                t = range.lowerBound
-                while t <= range.upperBound {
-                    if let v = comparisonSample(path, at: t) {
-                        let point = CGPoint(x: x(t), y: y(v, limit))
-                        if joined { compare.addLine(to: point) } else { compare.move(to: point); joined = true }
-                    } else { joined = false }
-                    t += step
+            func drawSeries(_ points: [PlotDatum], comparison: Bool) {
+                let threshold = plotGapThreshold(points, span: range.upperBound - range.lowerBound)
+                var line = Path()
+                var previous: Double?
+                for p in points where p.value.isFinite {
+                    let point = CGPoint(x: x(p.t), y: y(p.value, limit))
+                    if let previous, p.t - previous <= threshold { line.addLine(to: point) }
+                    else { line.move(to: point) }
+                    previous = p.t
                 }
-                clipped.stroke(compare, with: .color(signalColor(index).opacity(0.65)), style: StrokeStyle(lineWidth: 1.4, dash: [4, 4]))
+                let style = StrokeStyle(lineWidth: comparison ? 1.4 : (index == selected ? 2 : 1.5), lineCap: .round, lineJoin: .round, dash: comparison ? [4, 4] : [])
+                clipped.stroke(line, with: .color(signalColor(index).opacity(comparison ? 0.65 : 1)), style: style)
             }
+            drawSeries(plotData(path, clock: clock, range: range), comparison: false)
+            if clock.comparison { drawSeries(plotData(path, clock: clock, range: range, comparison: true), comparison: true) }
         }
         for (t, color) in [(clock.time, Color.primary), (clock.hover ?? -1, Color.secondary)] where t >= range.lowerBound && t <= range.upperBound {
             var cursor = Path()
@@ -264,6 +297,7 @@ GeometryReader { geo in
                     Button("이전 구간") { pan(-1) }
                     Button("다음 구간") { pan(1) }
                     Button("시간축 초기화") { updateRange(0...max(0.1, clock.duration)) }
+                    Button("통계 · 스펙트럼 · 상관 분석") { showAnalysis = true }
                     Divider()
                     Picker("드래그", selection: $interaction) {
                         Text("분석").tag("분석")
@@ -279,7 +313,7 @@ GeometryReader { geo in
                         .buttonStyle(.plain)
                         .popover(isPresented: $showAxisSettings) {
                             VStack(alignment: .leading, spacing: 8) {
-                                Text("Y축 범위 · \(signalUnit(primary))").font(.headline)
+                                Text("Y축 범위 · \(plotUnit(primary, clock: clock))").font(.headline)
                                 TextField("최소", value: $manualLow, format: .number)
                                 TextField("최대", value: $manualHigh, format: .number)
                             }.padding(12).frame(width: 190)
@@ -296,13 +330,13 @@ GeometryReader { geo in
                             HStack(spacing: 3) {
                                 Circle().fill(signalColor(index)).frame(width: 6, height: 6)
                                 Text(shortName(path)).fontWeight(index == selected ? .semibold : .regular)
-                                Text(sample(path, at: clock.hover ?? clock.time).map { String(format: "%.1f", $0) } ?? "—")
+                                Text(plotValue(path, clock: clock, at: clock.hover ?? clock.time).map { String(format: "%.1f", $0) } ?? "—")
                                     .monospacedDigit()
-                                Text(signalUnit(path)).foregroundStyle(.secondary)
+                                Text(plotUnit(path, clock: clock)).foregroundStyle(.secondary)
                             }.font(.system(size: 10))
                         }.buttonStyle(.plain).help(path)
                     }
-                    if paths.contains(where: { signalKey($0) == "speed" }) && clock.analysis.upperBound >= 226.8 && clock.analysis.lowerBound <= 244.8 {
+                    if clock.drive == nil && paths.contains(where: { signalKey($0) == "speed" }) && clock.analysis.upperBound >= 226.8 && clock.analysis.lowerBound <= 244.8 {
                         Image(systemName: "exclamationmark.triangle").foregroundStyle(.orange)
                             .help("분석 구간에 속도 데이터 공백이 포함됩니다.")
                     }
@@ -322,6 +356,7 @@ GeometryReader { geo in
     }
 
     var body: some View {
+        let _ = clock.drive?.revision
         GeometryReader { geo in
             if geo.size.height < 350 || geo.size.width < 380 {
                 compactBody
@@ -329,6 +364,7 @@ GeometryReader { geo in
                 regularBody
             }
         }
+        .sheet(isPresented: $showAnalysis) { AnalysisPanel(clock: clock, initialPath: primary) }
     }
 
     private var regularBody: some View {
@@ -348,6 +384,7 @@ GeometryReader { geo in
                 Button { zoom(0.5) } label: { Image(systemName: "plus.magnifyingglass") }.help("시간축 확대")
                 Button { zoom(2) } label: { Image(systemName: "minus.magnifyingglass") }.help("시간축 축소")
                 Button("초기화") { updateRange(0...max(0.1, clock.duration)) }
+                Button("분석 도구") { showAnalysis = true }
                 Spacer()
                 Picker("드래그", selection: $interaction) {
                     Text("분석").tag("분석")
@@ -357,7 +394,7 @@ GeometryReader { geo in
             }.controlSize(.small)
             plotCanvas.frame(minHeight: 165, idealHeight: 220)
             HStack {
-                Text("Y축 · \(signalUnit(primary))").font(.caption).foregroundStyle(.secondary)
+                Text("Y축 · \(plotUnit(primary, clock: clock))").font(.caption).foregroundStyle(.secondary)
                 Toggle("자동 범위", isOn: $automatic).toggleStyle(.checkbox).font(.caption)
                     .onChange(of: automatic) { _, enabled in
                         if !enabled {
@@ -385,12 +422,12 @@ GeometryReader { geo in
                         Text(path).font(.caption.monospaced())
                         if selected == index { Image(systemName: "checkmark.circle.fill").font(.caption) }
                         Spacer()
-                        Text(sample(path, at: clock.hover ?? clock.time).map { String(format: "%.1f %@", $0, signalUnit(path)) } ?? "데이터 없음")
+                        Text(plotValue(path, clock: clock, at: clock.hover ?? clock.time).map { String(format: "%.1f %@", $0, plotUnit(path, clock: clock)) } ?? "데이터 없음")
                             .font(.caption.monospacedDigit())
                     }.contentShape(Rectangle())
                 }.buttonStyle(.plain)
             }
-            if paths.contains(where: { signalKey($0) == "speed" }) && clock.analysis.upperBound >= 226.8 && clock.analysis.lowerBound <= 244.8 {
+            if clock.drive == nil && paths.contains(where: { signalKey($0) == "speed" }) && clock.analysis.upperBound >= 226.8 && clock.analysis.lowerBound <= 244.8 {
                 Label("분석 구간에 속도 데이터 공백이 포함됩니다.", systemImage: "exclamationmark.triangle")
                     .font(.caption).foregroundStyle(.orange)
             }

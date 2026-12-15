@@ -161,10 +161,8 @@ import SwiftUI
             try await shot("comparison")
             s.space = .library
             try await Task.sleep(for:.seconds(1))
-            jobs.failNext=true
-            jobs.start("가져오기","성공")
-            try await Task.sleep(for:.milliseconds(450))
-            try await Task.sleep(for:.seconds(2))
+            let check=jobs.submit("검사"){ _ in throw DriveFailure("오류 주입") }
+            await check.task?.value
             print("job",jobs.list[0].state)
             precondition(jobs.list[0].state.contains("실패"))
             guard marked else { print("FAIL marker keyboard input");exit(4) }

@@ -10,7 +10,12 @@ enum Space: String, CaseIterable, Identifiable {
     let clock = RouteClock()
     let bench = BenchModel()
     let studio = StudioModel()
-    let catalog = CatalogModel()
+    let catalog:CatalogModel
+    var jobs=Jobs()
+    var devices=false
+    var dbc:URL?
+    var loading:StudioJob?
+    var requestID=UUID()
     var opened: [Int] = []
     var title = ""
     var error: String?
@@ -24,11 +29,75 @@ enum Space: String, CaseIterable, Identifiable {
     var failSave = false
     var monitor: Any?
     var clean: Bool { space == .studio && studio.clean }
-    init() { bench.preset(3) }
+    init(catalog:CatalogModel?=nil) {
+        self.catalog=catalog ?? CatalogModel()
+        bench.preset(3)
+    }
+    func choose(copy:Bool){
+        let panel=NSOpenPanel()
+        panel.canChooseDirectories=true
+        panel.canChooseFiles=true
+        panel.allowsMultipleSelection=true
+        if panel.runModal() == .OK {
+            for url in panel.urls { ingest(url,copy:copy) }
+        }
+    }
+    func ingest(_ url:URL,copy:Bool){
+        let catalog=catalog
+        jobs.submit("가져오기 · "+url.lastPathComponent){ _ in
+            let ids=try await catalog.ingest(url,copy:copy)
+            catalog.selected=Set(ids)
+        }
+    }
+    func selectDBC(){
+        let p=NSOpenPanel()
+        p.allowedContentTypes=[UTType(filenameExtension:"dbc") ?? .data]
+        if p.runModal() == .OK,let url=p.url {dbc=url; if !opened.isEmpty {load(opened)} }
+    }
+    private func load(_ ids:[Int]){
+        guard ids.count<=2,let first=ids.first else {error="비교할 주행 두 개를 선택하세요.";return}
+        loading?.task?.cancel()
+        let requested=UUID()
+        requestID=requested
+        let files=catalog.files(first)
+        let other=ids.count==2 ? catalog.files(ids[1]) : []
+        let dbc=dbc
+        let label=ids.map{catalog.name($0)}.joined(separator:" ↔ ")
+        loading=jobs.submit("주행 준비 · "+label){[weak self] _ in
+            guard let self,self.requestID==requested else {throw CancellationError()}
+            let second=other.isEmpty ? nil : try await DriveLoader.load(other,dbc:dbc)
+            let drive=try await DriveLoader.load(files,dbc:dbc,comparison:second)
+            try Task.checkCancellation()
+            guard self.requestID==requested,self.catalog.files(first)==files else {throw CancellationError()}
+            self.clock.pause()
+            self.clock.drive=drive
+            self.clock.reset(drive.duration)
+            self.clock.setRange(.output,0...drive.duration)
+            self.clock.analysis=0...drive.duration
+            self.clock.comparison=second != nil
+            self.clock.videoIssue=drive.media.coverage.isEmpty ? "영상 없음" : nil
+            self.clock.gpsMissing=drive.gps.isEmpty
+            self.catalog.setDuration(drive.duration,for:first)
+            self.catalog.update([first]){r in
+                r.indexed=true;r.gps = !drive.gps.isEmpty;r.video = !drive.media.coverage.isEmpty
+                r.sync=drive.media.synchronized ? .synced : .pending
+                if (drive.metadata["incompleteSegments"] ?? "[]") != "[]" {r.completeness = .partial}
+            }
+            self.opened=ids;self.title=label
+            if second != nil {self.bench.preset(2)}
+            self.bench.useDrive(drive)
+            self.space = .bench
+        }
+    }
     func open(_ ids:[Int]) {
         guard let first = ids.first else { return }
+        guard !ids.contains(where:{catalog.records[$0]?.integrity == .damaged && catalog.isLive}) else {error="무결성 검사 실패 · 원본 위치를 확인하세요.";return}
         guard ids.allSatisfy({catalog.records[$0]?.connected == true}) else {
             error="원본 연결이 끊겼습니다. Library에서 위치를 다시 지정하세요. 기존 세션은 유지됩니다."
+            return
+        }
+        if catalog.isLive {
+            if opened==ids && clock.drive?.sourceURLs == catalog.files(first).map(\.url) {space = .bench} else {load(ids)}
             return
         }
         if let r=catalog.records[first] {
@@ -59,7 +128,7 @@ enum Space: String, CaseIterable, Identifiable {
                 let data = try space == .studio ?
                     JSONEncoder().encode(StudioDocument(items:studio.items)) :
                     JSONEncoder().encode(BenchSnapshot(root:bench.root,panels:bench.panels))
-                if panel.runModal() == .OK, let url = panel.url { try data.write(to:url,options:.atomic) }
+                if panel.runModal() == .OK, let url = panel.url { try data.write(to:url,options:.withoutOverwriting) }
             } else if space == .studio { studio.save(); error=studio.saveError } else { bench.save() }
         } catch { self.error = space.rawValue + " 저장 실패 · " + error.localizedDescription + " 편집 내용은 유지됩니다. 다른 이름으로 저장하세요." }
     }

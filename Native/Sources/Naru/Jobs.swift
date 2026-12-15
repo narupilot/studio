@@ -1,44 +1,50 @@
 import SwiftUI
 
-@MainActor @Observable final class Trial: Identifiable {
-    let id = UUID()
+typealias ReportProgress = @Sendable (Double) -> Void
+typealias JobOperation = @MainActor (@escaping ReportProgress) async throws -> Void
+
+@MainActor @Observable final class StudioJob:Identifiable {
+    let id=UUID()
     let name:String
-    let result:String
-    let finish:()->Void
-    var state = "대기"
-    var count = 0
+    var operation:JobOperation?
     var task:Task<Void,Never>?
-    init(_ name:String,_ result:String,finish:@escaping ()->Void) {
-        self.name=name; self.result=result; self.finish=finish
-    }
-    func run(fail:Bool) {
-        guard task == nil else {return}
-        state="진행 중"; count=0
-        task=Task {
-            defer { task=nil }
-            for n in 1...40 {
-                do { try await Task.sleep(for:.milliseconds(100)) }
-                catch { state="취소됨"; return }
-                if fail && n==20 { state="실패 · 테스트 오류 주입, 변경 없음"; return }
-                count=n
-            }
-            finish(); state="완료"
-        }
-    }
+    var state="대기"
+    var progress:Double?
+    var complete=false
+    init(_ name:String,operation:@escaping JobOperation){self.name=name;self.operation=operation}
     var symbol:String {
-        if task != nil {return "circle.dotted"}
-        if count == 40 {return "checkmark.circle"}
+        if task != nil {return "clock.arrow.circlepath"}
+        if complete {return "checkmark.circle"}
         return state=="취소됨" ? "stop.circle" : "exclamationmark.triangle"
+    }
+    func run(){
+        guard task==nil,let operation else{return}
+        state="진행 중";progress=nil
+        task=Task {
+            defer {task=nil}
+            do {
+                try Task.checkCancellation()
+                try await operation { [weak self] value in
+                    Task { @MainActor in
+                        guard value.isFinite,self?.task != nil else{return}
+                        self?.progress=max(0,min(1,value))
+                    }
+                }
+                complete=true;state="완료";self.operation=nil
+            } catch {
+                state=Task.isCancelled || error is CancellationError ? "취소됨" : "실패 · "+error.localizedDescription
+            }
+        }
     }
 }
 @MainActor @Observable final class Jobs {
-    var list:[Trial]=[]
-    var failNext=false
-    func start(_ name:String,_ result:String,finish:@escaping ()->Void = {}) {
-        let trial=Trial(name,result,finish:finish)
-        list.insert(trial,at:0)
-        trial.run(fail:failNext)
-        failNext=false
+    var list:[StudioJob]=[]
+    @discardableResult func submit(_ name:String,operation:@escaping JobOperation)->StudioJob {
+        let job=StudioJob(name,operation:operation)
+        list.insert(job,at:0)
+        if list.count>40,let i=list.lastIndex(where:{$0.complete}){list.remove(at:i)}
+        job.run()
+        return job
     }
 }
 struct JobMenu:View {
@@ -48,8 +54,8 @@ struct JobMenu:View {
         Button("작업",systemImage:jobs.list.contains(where:{$0.task != nil}) ? "clock.arrow.circlepath" : "checklist"){show.toggle()}
             .popover(isPresented:$show) {
                 VStack(alignment:.leading) {
-                    Text("작업 센터 · 합성 테스트").font(.headline)
-                    Text("진행률은 시뮬레이션 단계입니다. 실제 파일은 생성하지 않습니다.").font(.caption).foregroundStyle(.secondary)
+                    Text("작업 센터").font(.headline)
+                    Button("완료한 작업 지우기"){jobs.list.removeAll{$0.complete}}.disabled(!jobs.list.contains{$0.complete})
                     if jobs.list.isEmpty { Text("작업 없음").padding() }
                     else {
                         List(jobs.list) { task in
@@ -59,10 +65,10 @@ struct JobMenu:View {
                                     Text(task.state).font(.caption)
                                     Spacer()
                                     if task.task != nil { Button("취소"){ task.task?.cancel() } }
-                                    else if task.count < 40 {Button("재시도"){task.run(fail:false)}}
+                                    else if !task.complete {Button("재시도"){task.run()}}
                                 }
-                                if task.task != nil {ProgressView(value:Double(task.count),total:40)}
-                                if task.count==40 {Text(task.result).font(.caption).textSelection(.enabled)}
+                                if task.task != nil {ProgressView(value:task.progress)}
+
                             }.padding(.vertical,4)
                         }.frame(height:260)
                     }

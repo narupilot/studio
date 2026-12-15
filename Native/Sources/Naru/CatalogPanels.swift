@@ -51,13 +51,14 @@ struct CatalogSidebar: View {
 struct CatalogInspector: View {
     @Bindable var model: CatalogModel
     @State private var nameDraft = ""
+    @State private var relinkError: String?
     @FocusState private var nameFocused: Bool
     private var id: Int? { model.selection.count == 1 ? model.selection.first : nil }
     var body: some View {
         ScrollView {
             if let id, let record = model.records[id] {
                 VStack(alignment: .leading, spacing: 16) {
-                    CatalogThumbnail(id: id)
+                    CatalogThumbnail(id: id, url: model.videoURL(id), live: model.isLive)
                     VStack(alignment: .leading, spacing: 5) {
                         Text(model.name(id)).font(.headline)
                         Text(model.filename(id)).font(.caption.monospaced()).foregroundStyle(.secondary).textSelection(.enabled)
@@ -95,7 +96,7 @@ struct CatalogInspector: View {
                     HStack {
                         Button("원본 다시 연결…") { relink(id) }
                         if record.connected {
-                            Button("연결 끊기") { model.update([id]) { $0.connected = false; $0.relinkPath = nil } }
+                            Button("연결 끊기") { model.update([id]) { $0.connected = false; $0.manuallyDisconnected = true; $0.relinkPath = nil } }
                         }
                     }.controlSize(.small)
                     Divider()
@@ -115,6 +116,9 @@ struct CatalogInspector: View {
                 ).padding(16)
             }
         }
+        .alert("원본 연결 실패", isPresented: Binding(get: { relinkError != nil }, set: { if !$0 { relinkError = nil } })) {
+            Button("확인") { relinkError = nil }
+        } message: { Text(relinkError ?? "") }
     }
     private func detail(_ title: String, _ value: String) -> some View {
         HStack(alignment: .firstTextBaseline) {
@@ -138,12 +142,20 @@ struct CatalogInspector: View {
     }
     private func relink(_ id: Int) {
         let panel = NSOpenPanel()
-        panel.allowedContentTypes = [.movie]
-        panel.canChooseDirectories = false
+        panel.canChooseDirectories = model.isLive
+        panel.canChooseFiles = true
+        if !model.isLive { panel.allowedContentTypes = [.movie] }
         panel.allowsMultipleSelection = false
-        panel.message = "이 주행의 원본 영상을 선택하세요."
+        panel.message = "원본 파일 또는 원본이 있는 폴더를 선택하세요."
         if panel.runModal() == .OK, let url = panel.url {
-            model.update([id]) { $0.connected = true; $0.relinkPath = url.path }
+            if model.isLive {
+                Task {
+                    do { try await model.relink(id, to: url) }
+                    catch { relinkError = error.localizedDescription }
+                }
+            } else {
+                model.update([id]) { $0.connected = true; $0.relinkPath = url.path }
+            }
         }
     }
 }
@@ -198,7 +210,7 @@ struct CatalogActionSheet: View {
                     HStack(alignment: .top, spacing: 16) {
                         ForEach(request.ids, id: \.self) { id in
                             VStack(alignment: .leading, spacing: 8) {
-                                CatalogThumbnail(id: id)
+                                CatalogThumbnail(id: id, url: model.videoURL(id), live: model.isLive)
                                 Text(model.name(id)).font(.headline)
                                 Text("촬영 · " + model.dateText(id))
                                 Text("길이 · " + model.durationText(id))
@@ -211,7 +223,7 @@ struct CatalogActionSheet: View {
                     VStack(alignment: .leading, spacing: 10) {
                         ForEach(request.ids, id: \.self) { id in
                             HStack {
-                                CatalogThumbnail(id: id).frame(width: 64)
+                                CatalogThumbnail(id: id, url: model.videoURL(id), live: model.isLive).frame(width: 64)
                                 VStack(alignment: .leading) {
                                     Text(model.name(id)).font(.callout.weight(.medium))
                                     Text(model.dateText(id) + " · " + model.durationText(id)).font(.caption).foregroundStyle(.secondary)

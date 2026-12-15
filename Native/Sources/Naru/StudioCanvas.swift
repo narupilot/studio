@@ -1,19 +1,11 @@
 import SwiftUI
 import AppKit
 
-private func studioTint(_ name: String) -> Color {
-    switch name {
-    case "흰색": return .white
-    case "주황": return .orange
-    case "파랑": return .blue
-    case "분홍": return .pink
-    default: return Color(red: 0.25, green: 0.95, blue: 0.79)
-    }
-}
-
 struct StudioCanvas: View {
     @Bindable var model: StudioModel
     var clock: RouteClock
+    @State private var previewImage: CGImage?
+    @State private var renderError: String?
     @State private var originals: [StudioItem] = []
     @State private var marquee: CGRect?
     @State private var initialSelection: Set<UUID> = []
@@ -23,6 +15,7 @@ struct StudioCanvas: View {
     @Environment(\.displayScale) private var displayScale
 
     var body: some View {
+        let request = StudioSceneRequest(scene: StudioScene(items: model.items, drive: clock.drive, duration: clock.duration), time: clock.time)
         GeometryReader { outer in
             VStack(spacing: 0) {
                 if !model.clean {
@@ -44,9 +37,19 @@ struct StudioCanvas: View {
                         (model.clean ? Color.black : Color(red: 0.055, green: 0.07, blue: 0.09))
                             .contentShape(Rectangle())
                         ZStack(alignment: .topLeading) {
-                            SyntheticCamera(clock: clock, source: "Road")
-                                .frame(width: 1920, height: 1080)
-                                .clipped()
+                            Group {
+                                if let previewImage {
+                                    Image(decorative: previewImage, scale: 1).resizable()
+                                } else {
+                                    Color.black.overlay {
+                                        if let renderError { Text(renderError).foregroundStyle(.white) }
+                                        else { ProgressView() }
+                                    }
+                                }
+                            }
+                            .frame(width: 1920, height: 1080)
+                            .clipped()
+                            .allowsHitTesting(false)
                             Color.clear.contentShape(Rectangle())
                                 .onTapGesture {
                                     if !model.clean && !model.toolPan && !NSEvent.modifierFlags.contains(.shift) { model.selection = [] }
@@ -102,6 +105,17 @@ struct StudioCanvas: View {
             }
         }
         .ignoresSafeArea(model.clean ? .all : [])
+        .task(id: request) {
+            do {
+                let image = try await StudioSceneWorker.shared.image(request.scene, at: request.time)
+                previewImage = image
+                renderError = nil
+            } catch is CancellationError {
+            } catch {
+                previewImage = nil
+                renderError = "장면을 렌더링하지 못했습니다. \(error.localizedDescription)"
+            }
+        }
     }
 
     private func canvasControls(fit: Double) -> some View {
@@ -172,8 +186,7 @@ struct StudioCanvas: View {
     @ViewBuilder private func itemView(_ item: StudioItem, scale: Double, origin: CGPoint) -> some View {
         let selected = model.selection.contains(item.id) && !model.clean
         ZStack {
-            signalView(item)
-                .opacity(item.opacity)
+            Color.clear
                 .frame(width: item.width, height: item.height)
                 .contentShape(Rectangle())
                 .onTapGesture {
@@ -262,108 +275,6 @@ struct StudioCanvas: View {
             .onEnded { _ in
                 if !originals.isEmpty { model.endGesture(); originals = [] }
             }
-    }
-
-    private func signalView(_ item: StudioItem) -> some View {
-        let tint = studioTint(item.color)
-        let value = sample(item.path, at: clock.time)
-        let fraction = min(1, max(0, (value ?? 0) / signalMaximum(item.path)))
-        return Group {
-            if item.kind == "카메라" {
-                GeometryReader { geo in
-                    let w=geo.size.width/16, h=geo.size.height/9
-                    let k=(item.fillCamera == true ? max(w,h) : min(w,h)) * (item.cropZoom ?? 1)
-                    SyntheticCamera(clock:clock,source:item.path)
-                        .frame(width:k*16,height:k*9)
-                        .position(x:geo.size.width/2,y:geo.size.height/2)
-                }.background(.black).clipped()
-            } else if item.kind == "그래프" {
-                traceLayer(item,tint:tint)
-            } else if item.kind == "텍스트" {
-                Text(item.name)
-                    .font(.system(size: item.fontSize, weight: .semibold))
-                    .foregroundStyle(tint)
-                    .lineLimit(1).minimumScaleFactor(0.35)
-                    .padding(.horizontal, 12)
-            } else if item.kind == "도형" {
-                RoundedRectangle(cornerRadius: 16).fill(tint)
-            } else if item.kind == "원형" {
-                ZStack {
-                    Circle().stroke(tint.opacity(0.22), lineWidth: 8)
-                    Circle().trim(from: 0, to: fraction).stroke(tint, style: StrokeStyle(lineWidth: 8, lineCap: .round))
-                        .rotationEffect(.degrees(-90))
-                    VStack(spacing: 3) {
-                        Text(item.name).font(.system(size: max(12, item.fontSize*0.42)))
-                        Text(valueText(item)).font(.system(size: item.fontSize, weight: .semibold, design: .monospaced))
-                            .lineLimit(1).minimumScaleFactor(0.35)
-                    }.foregroundStyle(tint).padding(14)
-                }.padding(8)
-            } else {
-                VStack(alignment: .leading, spacing: 5) {
-                    Text(item.name).font(.system(size: max(12, item.fontSize*0.42), weight: .medium))
-                        .foregroundStyle(tint.opacity(0.8))
-                    Text(valueText(item))
-                        .font(.system(size: item.fontSize, weight: .semibold, design: .monospaced))
-                        .foregroundStyle(tint)
-                        .lineLimit(1).minimumScaleFactor(0.4)
-                    if item.kind == "막대" {
-                        GeometryReader { geo in
-                            ZStack(alignment: .leading) {
-                                Capsule().fill(tint.opacity(0.2))
-                                Capsule().fill(tint).frame(width: geo.size.width * fraction)
-                            }
-                        }.frame(height: 7)
-                    }
-                }.padding(.horizontal, 18)
-            }
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
-        .background(.black.opacity(item.backgroundAlpha ?? 0.62), in: RoundedRectangle(cornerRadius: 16))
-        .overlay { if item.outline == true {Rectangle().strokeBorder(tint,lineWidth:3)} }
-    }
-
-    private func traceLayer(_ item:StudioItem,tint:Color)->some View {
-        let now=clock.time
-        let span:Double=item.traceSeconds ?? 30
-        let label:String="\(item.path) · \(signalUnit(item.path)) · \(Int(span)) s"
-        return Canvas { ctx,size in
-            let axis=TimeAxis(range:(now-span)...now,width:size.width)
-            var trace=Path(), connected=false
-            for i in 0...400 {
-                let x:Double=Double(size.width)*Double(i)/400.0
-                guard let value=sample(item.path,at:axis.time(x)) else {connected=false;continue}
-                let y:Double=Double(size.height)*(0.5-0.48*value/signalMaximum(item.path))
-                let point=CGPoint(x:x,y:y)
-                if connected {trace.addLine(to:point)} else {trace.move(to:point)}
-                connected=true
-            }
-            ctx.stroke(trace,with:.color(tint),lineWidth:3)
-        }.padding(12).clipped()
-        .overlay(alignment:.bottomLeading){
-            Text(verbatim:label)
-                .font(.system(size:item.fontSize*0.55,design:.monospaced)).foregroundStyle(tint).padding(8)
-        }
-    }
-
-    private func signalMaximum(_ path: String) -> Double {
-        if path.contains("vEgo") || path.contains("targetSpeed") { return 120 }
-        if path.contains("steeringAngle") { return 40 }
-        if path.contains("aEgo") { return 2 }
-        if path == "route.distance" { return 10 }
-        return max(1, clock.duration)
-    }
-
-    private func valueText(_ item: StudioItem) -> String {
-        let path=item.path
-        guard let value = sample(path, at: clock.time) else { return "—" }
-        if let digits=item.decimals {return String(format:"%.*f",min(4,max(0,digits)),value)+" "+signalUnit(path)}
-        if path.contains("speed") || path.contains("vEgo") { return String(format: "%.0f km/h", value) }
-        if path.contains("distance") { return String(format: "%.1f km", value) }
-        if path.contains("aEgo") { return String(format: "%.2f m/s²", value) }
-        if path.contains("steeringAngle") { return String(format: "%.1f°", value) }
-        if path.contains("targetSpeed") { return String(format: "%.0f km/h", value) }
-        if path == "route.time" { return String(format: "%.1f s", value) }
-        return String(format: "%.0f", value)
     }
 
     @ViewBuilder private func canvasGuides(scale: Double) -> some View {
