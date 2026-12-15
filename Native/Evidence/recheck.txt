@@ -1,0 +1,5 @@
+marker key true key window true
+clock after 2s 211.96619116699995
+mouse drag 960.0 960.0
+job 실패 · 테스트 오류 주입, 변경 없음
+PASS

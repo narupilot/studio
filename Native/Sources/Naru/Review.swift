@@ -92,10 +92,19 @@ import SwiftUI
                 try await shot("bench\(i)")
                 precondition(s.clock.time==210)
             }
-            w.makeFirstResponder(nil)
-            key("m",46)
-            try await Task.sleep(for:.milliseconds(300))
-            precondition(s.clock.markers.contains{$0.time==210})
+            for _ in 0..<3 {
+                NSApp.activate(ignoringOtherApps:true)
+                w.makeKeyAndOrderFront(nil)
+                w.makeFirstResponder(nil)
+                try await Task.sleep(for:.milliseconds(250))
+                guard w.isKeyWindow else {continue}
+                key("m",46)
+                try await Task.sleep(for:.milliseconds(350))
+                if s.clock.markers.contains(where:{$0.time==210}) {break}
+            }
+            let marked=s.clock.markers.contains{$0.time==210}
+            print("marker key",marked,"key window",w.isKeyWindow)
+            fflush(stdout)
             s.clock.toggle()
             try await Task.sleep(for:.seconds(2))
             s.clock.pause()
@@ -158,6 +167,7 @@ import SwiftUI
             try await Task.sleep(for:.seconds(2))
             print("job",jobs.list[0].state)
             precondition(jobs.list[0].state.contains("실패"))
+            guard marked else { print("FAIL marker keyboard input");exit(4) }
             print("PASS"); fflush(stdout)
             exit(0)
         } catch { print(error); exit(1) }
