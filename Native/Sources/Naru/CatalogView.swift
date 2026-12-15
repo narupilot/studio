@@ -8,7 +8,11 @@ struct CatalogThumbnail: View {
     var url: URL? = nil
     var live = false
     @State private var preview: NSImage?
-    private static let cache = NSCache<NSURL, NSImage>()
+    private static let cache:NSCache<NSURL,NSImage> = {
+        let cache=NSCache<NSURL,NSImage>()
+        cache.countLimit=64
+        return cache
+    }()
     var body: some View {
         Group {
             if live {
@@ -26,11 +30,8 @@ struct CatalogThumbnail: View {
                     preview = nil
                     guard let url else { return }
                     if let image = Self.cache.object(forKey: url as NSURL) { preview = image; return }
-                    let generator = AVAssetImageGenerator(asset: AVURLAsset(url: url))
-                    generator.appliesPreferredTrackTransform = true
-                    generator.maximumSize = CGSize(width: 480, height: 270)
-                    if let result = try? await generator.image(at: .zero), !Task.isCancelled {
-                        let image = NSImage(cgImage: result.image, size: .zero)
+                    if let result = try? await CatalogImages.shared.image(url), !Task.isCancelled {
+                        let image = NSImage(cgImage: result, size: .zero)
                         Self.cache.setObject(image, forKey: url as NSURL)
                         preview = image
                     }

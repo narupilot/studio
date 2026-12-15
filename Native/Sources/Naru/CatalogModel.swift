@@ -178,7 +178,11 @@ struct CatalogRecord: Identifiable, Codable {
     var isLive: Bool { live }
     func videoURL(_ id: Int) -> URL? {
         guard records[id]?.connected == true else { return nil }
-        return files(id).first { CatalogDisk.videos.contains($0.url.pathExtension.lowercased()) }?.url
+        let videos=files(id).filter{CatalogDisk.videos.contains($0.url.pathExtension.lowercased())}
+        for source in ["Road","Wide","QCamera"] {
+            if let item=videos.first(where:{mediaSource($0.name)==source}) {return item.url}
+        }
+        return videos.first(where:{mediaSource($0.name)==nil})?.url
     }
     func files(_ id: Int) -> [SourceFile] { records[id]?.sources ?? [] }
     func setDuration(_ seconds: Double, for id: Int) {

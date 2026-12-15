@@ -23,7 +23,7 @@ enum MediaError: LocalizedError {
     }
 }
 
-private func mediaSource(_ name: String) -> String? {
+func mediaSource(_ name: String) -> String? {
     let s = name.lowercased().replacingOccurrences(of: "_", with: "").replacingOccurrences(of: "-", with: "")
     if s.contains("qcamera") || s.contains("qencode") { return "QCamera" }
     if s.contains("ecamera") || s.contains("wide") { return "Wide" }
@@ -321,6 +321,24 @@ private struct ElementaryIndex {
         }
         guard videoPID != nil else { throw MediaError.invalid("비디오 PES가 없습니다.") }
         return try ElementaryIndex(data: stream, codec: .h264, anchors: anchors)
+    }
+}
+
+/// Serialize thumbnail work so opening a large gallery cannot spawn a decoder per visible cell.
+actor CatalogImages {
+    static let shared = CatalogImages()
+    func image(_ url: URL) throws -> CGImage? {
+        try Task.checkCancellation()
+        let decoder = try MediaDecoder(url:url)
+        defer {decoder.close()}
+        guard decoder.count>0,let frame=try decoder.image(at:0) else {return nil}
+        try Task.checkCancellation()
+        let ratio=min(1,480/Double(frame.width),270/Double(frame.height))
+        let w=max(1,Int(Double(frame.width)*ratio)),h=max(1,Int(Double(frame.height)*ratio))
+        guard let ctx=CGContext(data:nil,width:w,height:h,bitsPerComponent:8,bytesPerRow:0,
+            space:CGColorSpaceCreateDeviceRGB(),bitmapInfo:CGImageAlphaInfo.premultipliedLast.rawValue) else{return nil}
+        ctx.draw(frame,in:CGRect(x:0,y:0,width:w,height:h))
+        return ctx.makeImage()
     }
 }
 

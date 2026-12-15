@@ -39,7 +39,7 @@ struct CatalogProbe: Sendable {
 }
 
 enum CatalogDisk {
-    static let videos: Set<String> = ["mp4", "mov", "m4v", "hevc", "h265", "ts"]
+    static let videos: Set<String> = ["mp4", "mov", "m4v", "hevc", "h265", "h264", "ts"]
     static func supported(_ name: String) -> Bool {
         let lower = name.lowercased()
         return videos.contains((lower as NSString).pathExtension) ||
