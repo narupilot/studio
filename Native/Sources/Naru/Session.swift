@@ -14,8 +14,12 @@ enum Space: String, CaseIterable, Identifiable {
     var jobs=Jobs()
     var devices=false
     var dbc:URL?
-    var loading:StudioJob?
-    var requestID=UUID()
+    @ObservationIgnored var preparation:Task<Void,Never>?
+    @ObservationIgnored var window:Range<Double> = 0..<0
+    @ObservationIgnored var otherPlan:RoutePlan?
+    @ObservationIgnored var requestID=UUID()
+    @ObservationIgnored private var currentDemand:Bool?
+    @ObservationIgnored private var predicted=false
     var opened: [Int] = []
     var title = ""
     var error: String?
@@ -56,41 +60,104 @@ enum Space: String, CaseIterable, Identifiable {
     }
     private func load(_ ids:[Int]){
         guard ids.count<=2,let first=ids.first else {error="비교할 주행 두 개를 선택하세요.";return}
-        loading?.task?.cancel()
-        let requested=UUID()
-        requestID=requested
+        preparation?.cancel();currentDemand=nil
+        clock.moved=nil
         let files=catalog.files(first)
-        let other=ids.count==2 ? catalog.files(ids[1]) : []
-        let dbc=dbc
-        let label=ids.map{catalog.name($0)}.joined(separator:" ↔ ")
-        loading=jobs.submit("주행 준비 · "+label){[weak self] _ in
-            guard let self,self.requestID==requested else {throw CancellationError()}
-            let second=other.isEmpty ? nil : try await DriveLoader.load(other,dbc:dbc)
-            let drive=try await DriveLoader.load(files,dbc:dbc,comparison:second)
-            try Task.checkCancellation()
-            guard self.requestID==requested,self.catalog.files(first)==files else {throw CancellationError()}
-            self.clock.pause()
-            self.clock.drive=drive
-            self.clock.reset(drive.duration)
-            self.clock.setRange(.output,0...drive.duration)
-            self.clock.analysis=0...drive.duration
-            self.clock.comparison=second != nil
-            self.clock.videoIssue=drive.media.coverage.isEmpty ? "영상 없음" : nil
-            self.clock.gpsMissing=drive.gps.isEmpty
-            self.catalog.setDuration(drive.duration,for:first)
-            self.catalog.update([first]){r in
-                r.indexed=true;r.gps = !drive.gps.isEmpty;r.video = !drive.media.coverage.isEmpty
-                r.sync=drive.hasCaptureMapping ? .synced : .pending
-                r.logDetails=drive.metadata.filter { ["deviceType","version","gitCommit","gitBranch","carFingerprint"].contains($0.key) }
-                if (drive.metadata["incompleteSegments"] ?? "[]") != "[]" {r.completeness = .partial}
+        let plan=RoutePlan(files,dbc:dbc)
+        otherPlan=ids.count==2 ? RoutePlan(catalog.files(ids[1]),dbc:dbc) : nil
+        let a=files.first?.segment ?? 0,b=files.last?.segment ?? a
+        let estimate=Double(max(1,min(b,10000000)-max(0,a)+1))*60
+        let hint=max(catalog.duration(first),estimate)
+        do {
+            clock.drive=try DriveData(plan:plan,durationHint:hint)
+        } catch {self.error=error.localizedDescription;return}
+        clock.reset(hint)
+        clock.setRange(.output,0...hint)
+        clock.analysis=0...hint
+        clock.comparison=otherPlan != nil
+        clock.videoIssue=nil;clock.gpsMissing=false
+        opened=ids;title=ids.map{catalog.name($0)}.joined(separator:" ↔ ")
+        if otherPlan != nil {bench.preset(2)}
+        var transaction=Transaction(animation:nil)
+        transaction.disablesAnimations=true
+        withTransaction(transaction){space = .bench}
+        clock.moved={ [weak self] t in
+            guard let self else{return}
+            if !self.window.contains(t) {self.refresh(force:true,predict:self.clock.playing && t.truncatingRemainder(dividingBy:60)>38)}
+            else if !self.predicted && self.clock.playing && t>=self.window.upperBound-22 {
+                self.refresh(force:true,predict:true)
             }
-            self.opened=ids;self.title=label
-            if second != nil {self.bench.preset(2)}
-            self.bench.useDrive(drive)
-            self.bench.markClean()
-            self.space = .bench
+        }
+        refresh()
+    }
+    var wantsSignals:Bool {
+        if space == .studio {return true}
+        if space != .bench {return false}
+        return bench.panels.values.contains{ panel in
+            (bench.maximized==nil || bench.maximized==panel.id) &&
+            (panel.kind != .camera && panel.kind != .map || panel.statusHUD==true)
         }
     }
+    func refresh(force:Bool=false,predict:Bool=false){
+        guard catalog.isLive,let initial=clock.drive else{return}
+        if space == .library {preparation?.cancel();currentDemand=nil;return}
+        if !force,currentDemand==wantsSignals {return}
+        currentDemand=wantsSignals;predicted=predict
+        preparation?.cancel()
+        let token=UUID()
+        requestID=token
+        let t=clock.time,signals=wantsSignals,plan=initial.plan,other=otherPlan
+        let estimate=floor(t/60)*60
+        window=estimate..<(estimate+60)
+        clock.panelError=nil
+        preparation=Task { [weak self] in
+            do {
+                if t>0 {try await Task.sleep(for:.milliseconds(55))}
+                var comparison=initial.comparison
+                var stages:[RoutePlan.Stage]=[.timing]
+                if signals {stages.append(.signals)}
+                stages.append(.prefetch)
+                if signals && predict {stages.append(.neighborSignals)}
+                for stage in stages {
+                    try Task.checkCancellation()
+                    if stage == .neighborSignals {try await Task.sleep(for:.milliseconds(300));guard self?.clock.playing==true else{return}}
+                    if let other,signals,stage == .prefetch {
+                        comparison=try await other.snapshot(at:t,stage:.signals)
+                    }
+                    let snapshot:DriveData
+                    do {snapshot=try await plan.snapshot(at:t,stage:stage,comparison:comparison)}
+                    catch where stage == .prefetch || stage == .neighborSignals {return}
+                    try Task.checkCancellation()
+                    guard let self,self.requestID==token,self.space != .library else{return}
+                    self.clock.drive=snapshot
+                    if !initial.readyTimes,stage == .timing,self.clock.time==0,!self.clock.playing,
+                       let start=snapshot.media.coverage["Road"]?.first?.lowerBound ?? snapshot.media.times.first,
+                       start>0,start<2 {self.clock.seek(start)}
+                    self.clock.gpsMissing=snapshot.gps.isEmpty
+                    if snapshot.exactEnd {self.clock.refineDuration(snapshot.duration)}
+                    if let interval=snapshot.activeRange,interval.contains(t) {
+                        if !interval.contains(self.clock.time),self.clock.time != t,stage == .timing {
+                            self.refresh(force:true);return
+                        }
+                        self.window=interval.lowerBound..<max(interval.lowerBound,interval.upperBound.nextUp)
+                    }
+                    if stage == .prefetch,signals,snapshot.focus==plan.files.first?.segment,let first=self.opened.first {
+                        self.catalog.update([first]){r in
+                            if snapshot.exactEnd {r.seconds=snapshot.duration}
+                            r.gps = r.gps || !snapshot.gps.isEmpty
+                            r.logDetails=snapshot.metadata.filter {["deviceType","version","gitCommit","gitBranch","carFingerprint"].contains($0.key)}
+                            if snapshot.metadata["incompleteSegments"] != "[]" {r.completeness = .partial}
+                        }
+                    }
+                    if !snapshot.hasLogs {break}
+                }
+            } catch {
+                guard !Task.isCancelled,let self,self.requestID==token else{return}
+                self.clock.panelError=error.localizedDescription
+            }
+        }
+    }
+
     func open(_ ids:[Int]) {
         guard let first = ids.first else { return }
         guard !ids.contains(where:{catalog.records[$0]?.integrity == .damaged && catalog.isLive}) else {error="무결성 검사 실패 · 원본 위치를 확인하세요.";return}
@@ -99,7 +166,7 @@ enum Space: String, CaseIterable, Identifiable {
             return
         }
         if catalog.isLive {
-            if opened==ids && clock.drive?.sourceURLs == catalog.files(first).map(\.url) {space = .bench} else {load(ids)}
+            if opened==ids && clock.drive?.plan.files == catalog.files(first) {space = .bench;refresh()} else {load(ids)}
             return
         }
         if let r=catalog.records[first] {

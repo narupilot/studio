@@ -25,6 +25,16 @@ import AVFoundation
         let times=drive.media.times
         try #require(times.count>10)
         let middle=times[times.count/2]
+        let lazy=RoutePlan(files)
+        let timing=try await lazy.snapshot(at:middle,stage:.timing)
+        #expect(timing.indexes.isEmpty && timing.pendingSignals)
+        #expect(timing.media.nearestStamp("Road",at:middle)?.t == middle)
+        let active=try await lazy.snapshot(at:middle,stage:.signals)
+        #expect(active.indexes.count==1)
+        let interval=(middle-0.25)...(middle+0.25)
+        #expect(active.points("carState.vEgo",in:interval)==drive.points("carState.vEgo",in:interval))
+        let reopened=try await RoutePlan(files).snapshot(at:middle,stage:.signals)
+        #expect(reopened.index==active.index)
         let result=try await Task.detached{
             print("MODEL",drive.model(at:middle).count)
             try await withThrowingTaskGroup(of:Void.self) { group in

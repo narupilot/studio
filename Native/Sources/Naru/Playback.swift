@@ -43,24 +43,44 @@ struct RealTrack:View {
 @MainActor @Observable final class CameraPump {
     var frame:CGImage?
     var status="영상 준비 중"
-    private var request:Double?
-    private var running=false
-    func seek(_ t:Double,source:String,drive:DriveData){
-        request=t
-        guard !running else{return}
-        running=true
-        Task {
-            defer{running=false}
-            while let target=request {
-                request=nil
-                do {
-                    let image=try await Task.detached(priority:.userInitiated){
-                        try drive.media.frame(source,at:target)
-                    }.value
-                    if let next=request,abs(next-target)>0.3 {frame=nil;status="탐색 중";continue}
-                    frame=image;status=image==nil ? "영상 없음 · "+source : ""
-                } catch {frame=nil;status=error.localizedDescription}
+    private var worker:Task<CGImage?,Error>?
+    private var queued:(Double,DriveData)?
+    private var generation=0
+    private var pendingTime=0.0
+    func stop(){
+        generation &+= 1
+        worker?.cancel();worker=nil;queued=nil
+    }
+    func seek(_ t:Double,source:String,drive:DriveData,playing:Bool){
+        if playing, worker != nil,abs(t-pendingTime)<0.3,drive.readyTimes {
+            queued=(t,drive);return
+        }
+        stop()
+        let token=generation
+        let preview = !drive.readyTimes
+        if !playing && (t != pendingTime || preview) {frame=nil}
+        pendingTime=t
+        status="영상 준비 중"
+        if preview && t != 0 {return}
+        let work=Task.detached(priority:.userInitiated){ () throws ->CGImage? in
+            if preview {
+                guard let first=drive.plan.files.first(where:{mediaSource($0.name)==mediaSource(source)}) else{return nil}
+                return try DriveMedia.poster(first)
             }
+            return try drive.media.frame(source,at:t)
+        }
+        worker=work
+        Task {
+            let result=await work.result
+            guard generation==token else{return}
+            worker=nil
+            switch result {
+            case .success(let image):
+                frame=image
+                status=image==nil ? "영상 없음 · "+source : preview ? "첫 프레임 · 동기화 대기" : drive.hasLogs && drive.metadata["captureFallback"]==nil && drive.media.verified(source,at:t) ? "" : "미동기화"
+            case .failure(let error):frame=nil;status=error.localizedDescription
+            }
+            if let (time,data)=queued {seek(time,source:source,drive:data,playing:true)}
         }
     }
 }
@@ -71,7 +91,7 @@ struct PlaybackCamera:View {
     var body:some View {
         if let drive=clock.drive {
             LiveCamera(clock:clock,source:source,drive:drive,nativeSize:$nativeSize)
-                .id("\(ObjectIdentifier(drive))-\(source)")
+                .id("\(ObjectIdentifier(drive.plan))-\(source)")
         } else {
             #if DEBUG
             SyntheticCamera(clock:clock,source:source)
@@ -93,9 +113,19 @@ private struct LiveCamera:View {
             if let frame=pump.frame {
                 Image(decorative:frame,scale:1).resizable().scaledToFit()
                     .onChange(of:CGSize(width:frame.width,height:frame.height),initial:true){_,size in nativeSize=size}
+                    #if DEBUG
+                    .onAppear {LoadMetrics.frame()}
+                    #endif
                     .accessibilityElement().accessibilityLabel(source+" 카메라")
             }
-            else {Text(pump.status).foregroundStyle(.white)}
-        }.onChange(of:clock.time,initial:true){_,t in pump.seek(t,source:source,drive:drive)}
+            if !pump.status.isEmpty {
+                Text(!drive.readyTimes ? clock.panelError ?? pump.status : pump.status)
+                    .foregroundStyle(.white).padding(4).background(.black.opacity(0.75))
+                    .frame(maxHeight:.infinity,alignment:pump.frame == nil ? .center:.bottom)
+            }
+        }.onChange(of:clock.time,initial:true){_,t in pump.seek(t,source:source,drive:drive,playing:clock.playing)}
+        .onChange(of:ObjectIdentifier(drive.media)){_,_ in
+            pump.seek(clock.time,source:source,drive:drive,playing:clock.playing)
+        }.onDisappear {pump.stop()}
     }
 }

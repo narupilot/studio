@@ -58,16 +58,17 @@ final class MediaDecoderPool<Resource: AnyObject>: @unchecked Sendable {
     private func acquire(_ url: URL) throws -> (Slot, Resource) {
         condition.lock()
         while true {
+            if Task.isCancelled { condition.unlock(); throw CancellationError() }
             if let slot = slots[url] {
-                if slot.busy { condition.wait(); continue }
-                guard let resource = slot.resource else { condition.wait(); continue }
+                if slot.busy { _ = condition.wait(until: Date(timeIntervalSinceNow: 0.05)); continue }
+                guard let resource = slot.resource else { _ = condition.wait(until: Date(timeIntervalSinceNow: 0.05)); continue }
                 slot.busy = true
                 condition.unlock()
                 return (slot, resource)
             }
             if slots.count >= limit {
                 guard let victim = slots.filter({ !$0.value.busy }).min(by: { $0.value.used < $1.value.used }) else {
-                    condition.wait()
+                    _ = condition.wait(until: Date(timeIntervalSinceNow: 0.05))
                     continue
                 }
                 // Invalidate only idle resources, before opening their replacement.
@@ -111,22 +112,42 @@ final class MediaDecoderPool<Resource: AnyObject>: @unchecked Sendable {
 /// Call frame from a worker thread for playback and export.
 final class DriveMedia: @unchecked Sendable {
     let duration: Double
-    let coverage: [String: [ClosedRange<Double>]]
     let times: [Double]
-    let synchronized: Bool
-    private let hardwareLock = NSLock()
-    private let pool = MediaDecoderPool<MediaDecoder>(limit: 4, open: { try MediaDecoder(url: $0) }, close: { $0.close() })
+    private let pool: MediaDecoderPool<MediaDecoder>
     private let files: [String: [Int: SourceFile]]
-    private let stamps: [String: [FrameStamp]]
+    private let stateLock = NSLock()
+    private var stamps: [String: [FrameStamp]]
+    private var storedCoverage: [String: [ClosedRange<Double>]]
+    private var checked: [URL: Bool] = [:]
+    private var problems: [String]
+    private let structurallyValid: Bool
     private var hardware: [URL: Bool] = [:]
-    let issues: [String]
+
+    var coverage: [String: [ClosedRange<Double>]] {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return storedCoverage
+    }
+    var synchronized: Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        let count = files.values.reduce(0) { $0 + $1.count }
+        return structurallyValid && count > 0 && checked.count == count && checked.values.allSatisfy { $0 }
+    }
+    var issues: [String] {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return problems
+    }
     var hardwareAccelerated: Bool? {
-        hardwareLock.lock()
-        defer { hardwareLock.unlock() }
+        stateLock.lock()
+        defer { stateLock.unlock() }
         return hardware.isEmpty ? nil : hardware.values.allSatisfy { $0 }
     }
 
-    init(files input: [SourceFile], frames: [FrameStamp]) throws {
+    init(files input: [SourceFile], frames: [FrameStamp], sharing: DriveMedia? = nil,
+         firstSegment: Int? = nil, allowEstimates: Bool = true) throws {
+        pool = sharing?.pool ?? MediaDecoderPool<MediaDecoder>(limit: 4, open: { try MediaDecoder(url: $0) }, close: { $0.close() })
         var mapped: [String: [Int: SourceFile]] = [:]
         let videos = input.filter { ["hevc", "h265", "h264", "ts", "mp4", "mov", "m4v"].contains($0.url.pathExtension.lowercased()) }
         for file in videos {
@@ -135,87 +156,78 @@ final class DriveMedia: @unchecked Sendable {
             if mapped[key]?[file.segment] != nil { throw MediaError.invalid("중복 카메라 구간") }
             mapped[key, default: [:]][file.segment] = file
         }
-        self.files = mapped
+        files = mapped
         var grouped: [String: [FrameStamp]] = [:]
-        var valid = !mapped.isEmpty
-        var ranges: [String: [ClosedRange<Double>]] = [:]
-        var problems: [String] = []
-        let firstSegment = mapped.values.flatMap { $0.keys }.min() ?? 0
+        var valid = !mapped.isEmpty && !frames.isEmpty
+        var messages: [String] = []
         var frameIndex: [String: [Int: [FrameStamp]]] = [:]
         for frame in frames where frame.t.isFinite && frame.t >= 0 && frame.ordinal >= 0 {
-            if let key = mediaSource(frame.source) {
+            if let key = mediaSource(frame.source), mapped[key]?[frame.segment] != nil {
                 frameIndex[key, default: [:]][frame.segment, default: []].append(frame)
             }
         }
+        let origin = firstSegment ?? mapped.values.flatMap { $0.keys }.min() ?? 0
         for (source, segments) in mapped {
             var accepted: [FrameStamp] = []
             for segment in segments.keys.sorted() {
+                try Task.checkCancellation()
                 guard let file = segments[segment] else { continue }
-                let decoder: MediaDecoder
-                do {
-                    decoder = try MediaDecoder(url: file.url)
-                } catch {
-                    valid = false
-                    problems.append("\(source) · \(segment) · \(error.localizedDescription)")
-                    continue
-                }
                 var values = (frameIndex[source]?[segment] ?? []).sorted { $0.ordinal < $1.ordinal }
-                if frames.isEmpty {
-                    // Media-only playback uses local presentation time. Raw streams have no clock,
-                    // so their 20 fps cadence is an explicit estimate and synchronization stays pending.
-                    valid = false
-                    let native = decoder.presentationTimes
-                    let base = native.compactMap { $0 }.first ?? 0
-                    values = (0..<decoder.count).map { ordinal in
-                        let local = native[ordinal].map { $0 - base } ?? Double(ordinal) / 20
-                        return FrameStamp(source: source, segment: segment, ordinal: ordinal,
-                            t: Double(segment - firstSegment) * 60 + max(0, local), frameID: ordinal)
-                    }
-                } else {
-                    if values.count != decoder.count || values.isEmpty { valid = false }
-                    let ordinals = values.map(\.ordinal)
-                    if zip(values, values.dropFirst()).contains(where: { $0.t >= $1.t }) {
-                        valid = false
-                        problems.append("\(source) · \(segment) · 로그 시간 순서 불일치")
-                        values = []
-                    }
-                    if Set(ordinals).count != ordinals.count || ordinals.first != 0 ||
-                        ordinals != Array(0..<ordinals.count) { valid = false }
-                    let native = decoder.presentationTimes
-                    if let first = values.first, first.ordinal < native.count, let p0 = native[first.ordinal] {
-                        // TS has an independent PTS clock. Only a constant offset to log capture
-                        // time supports ordinal correspondence.
-                        if values.contains(where: { stamp in
-                            guard native.indices.contains(stamp.ordinal), let p = native[stamp.ordinal] else { return false }
-                            return abs((p - p0) - (stamp.t - first.t)) > 0.025
-                        }) {
-                            valid = false
-                            problems.append("\(source) · \(segment) · 표시 시간 불일치")
-                            values = []
+                // Logged snapshots never open media during initialization.
+                if frames.isEmpty && allowEstimates && segment >= origin {
+                    do {
+                        let decoder = try MediaDecoder(url: file.url)
+                        let native = decoder.presentationTimes
+                        let base = native.compactMap { $0 }.first ?? 0
+                        values = (0..<decoder.count).map { ordinal in
+                            let local = native[ordinal].map { $0 - base } ?? Double(ordinal) / 20
+                            return FrameStamp(source: source, segment: segment, ordinal: ordinal,
+                                t: Double(segment - origin) * 60 + max(0, local), frameID: ordinal)
                         }
-                    }
-                    if values.contains(where: { $0.ordinal >= decoder.count }) {
-                        valid = false
-                        problems.append("\(source) · \(segment) · 영상 범위를 넘는 로그 프레임")
-                    }
-                    if values.count != decoder.count {
-                        problems.append("\(source) · \(segment) · 로그 \(values.count) / 영상 \(decoder.count)")
+                    } catch {
+                        messages.append("\(source) · \(segment) · \(error.localizedDescription)")
                     }
                 }
-                let unique = Dictionary(grouping: values.filter { $0.ordinal < decoder.count }, by: \.ordinal)
-                accepted += unique.values.compactMap { $0.count == 1 ? $0.first : nil }
+                let unique = Dictionary(grouping: values, by: \.ordinal)
+                let ordered = unique.values.compactMap { $0.count == 1 ? $0.first : nil }.sorted { $0.ordinal < $1.ordinal }
+                let increasing = !zip(ordered, ordered.dropFirst()).contains { $0.t >= $1.t }
+                if ordered.count != values.count || !increasing || ordered.isEmpty ||
+                    ordered.map(\.ordinal) != Array(0..<ordered.count) {
+                    valid = false
+                    messages.append("\(source) · \(segment) · 로그 프레임 누락 또는 순서 불일치")
+                }
+                if increasing { accepted += ordered }
             }
-            accepted.sort { $0.t < $1.t }
-            grouped[source] = accepted
-            ranges[source] = Self.intervals(accepted.map(\.t))
+            grouped[source] = accepted.sorted { $0.t < $1.t }
         }
         stamps = grouped
-        coverage = ranges
+        storedCoverage = grouped.mapValues { Self.intervals($0.map(\.t)) }
         let reference = ["Road", "Wide", "Driver", "QCamera"].compactMap { grouped[$0] }.first { !$0.isEmpty } ?? []
         times = Array(Set(reference.map(\.t))).sorted()
         duration = max(0, grouped.values.flatMap { $0.map(\.t) }.max() ?? 0)
-        synchronized = valid && !reference.isEmpty
-        issues = problems
+        structurallyValid = valid && !reference.isEmpty
+        problems = messages
+    }
+
+    /// Decode a full-size first image. Raw streams first use a bounded prefix to avoid
+    /// indexing the entire segment for a thumbnail.
+    static func poster(_ file: SourceFile) throws -> CGImage? {
+        try Task.checkCancellation()
+        let ext = file.url.pathExtension.lowercased()
+        if ["hevc", "h265", "h264"].contains(ext) {
+            let handle = try FileHandle(forReadingFrom: file.url)
+            defer { try? handle.close() }
+            if let prefix = try handle.read(upToCount: 4 * 1024 * 1024), !prefix.isEmpty,
+               let index = try? ElementaryIndex(data: prefix, codec: ext == "h264" ? .h264 : .hevc),
+               let decoder = try? ElementaryDecoder(index: index) {
+                defer { decoder.close() }
+                if let image = try? decoder.image(at: 0) { return image }
+            }
+        }
+        try Task.checkCancellation()
+        let decoder = try MediaDecoder(url: file.url)
+        defer { decoder.close() }
+        return decoder.count > 0 ? try decoder.image(at: 0) : nil
     }
 
     static func intervals(_ input: [Double]) -> [ClosedRange<Double>] {
@@ -236,10 +248,12 @@ final class DriveMedia: @unchecked Sendable {
         return result
     }
 
-    func nearestStamp(_ source:String,at time:Double)->FrameStamp? {
-        guard time.isFinite, let key = mediaSource(source), let entries = stamps[key], !entries.isEmpty,
-              coverage[key]?.contains(where: { $0.contains(time) }) == true else { return nil }
-        // Nearest original timestamp, constrained to the same continuous coverage interval.
+    func nearestStamp(_ source: String, at time: Double) -> FrameStamp? {
+        guard time.isFinite, let key = mediaSource(source) else { return nil }
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        guard let entries = stamps[key], !entries.isEmpty,
+              storedCoverage[key]?.contains(where: { $0.contains(time) }) == true else { return nil }
         var lo = 0, hi = entries.count
         while lo < hi {
             let mid = (lo + hi) / 2
@@ -250,18 +264,71 @@ final class DriveMedia: @unchecked Sendable {
         return entries[index]
     }
 
-    func frame(_ source: String, at time: Double) throws -> CGImage? {
-        guard let stamp=nearestStamp(source,at:time),let key=mediaSource(source) else{return nil}
-        guard let file = files[key]?[stamp.segment] else { return nil }
-        return try pool.withResource(for: file.url) { decoder in
-            guard stamp.ordinal < decoder.count else { throw MediaError.invalid("프레임 인덱스 범위 초과") }
-            let image = try decoder.image(at: stamp.ordinal)
-            if let accelerated = decoder.hardwareAccelerated {
-                hardwareLock.lock()
-                hardware[file.url] = accelerated
-                hardwareLock.unlock()
+    /// Validate only the requested source and segment while its decoder is exclusively leased.
+    private func validate(_ source: String, segment: Int, file: SourceFile, decoder: MediaDecoder) {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        guard checked[file.url] == nil else { return }
+        let values = (stamps[source] ?? []).filter { $0.segment == segment }.sorted { $0.ordinal < $1.ordinal }
+        let native = decoder.presentationTimes
+        var usable = values.filter { $0.ordinal < decoder.count }
+        var valid = values.count == decoder.count && !values.isEmpty
+        if let first = usable.first, native.indices.contains(first.ordinal), let p0 = native[first.ordinal] {
+            if usable.contains(where: { stamp in
+                guard native.indices.contains(stamp.ordinal), let p = native[stamp.ordinal] else { return false }
+                return abs((p - p0) - (stamp.t - first.t)) > 0.025
+            }) {
+                valid = false
+                usable = []
+                problems.append("\(source) · \(segment) · 표시 시간 불일치")
             }
-            return image
+        }
+        if values.count != decoder.count {
+            problems.append("\(source) · \(segment) · 로그 \(values.count) / 영상 \(decoder.count)")
+        }
+        checked[file.url] = valid
+        let others = (stamps[source] ?? []).filter { $0.segment != segment }
+        let updated = (others + usable).sorted { $0.t < $1.t }
+        stamps[source] = updated
+        storedCoverage[source] = Self.intervals(updated.map(\.t))
+    }
+
+    func verified(_ source:String, at time:Double)->Bool {
+        guard let stamp=nearestStamp(source,at:time),let key=mediaSource(source),
+              let url=files[key]?[stamp.segment]?.url else{return false}
+        stateLock.lock();defer{stateLock.unlock()}
+        return checked[url]==true
+    }
+
+    func frame(_ source: String, at time: Double) throws -> CGImage? {
+        try Task.checkCancellation()
+        guard let stamp = nearestStamp(source, at: time), let key = mediaSource(source),
+              let file = files[key]?[stamp.segment] else { return nil }
+        do {
+            return try pool.withResource(for: file.url) { decoder in
+                try Task.checkCancellation()
+                validate(key, segment: stamp.segment, file: file, decoder: decoder)
+                guard let current = nearestStamp(key, at: time), current.segment == stamp.segment,
+                      current.ordinal < decoder.count else { return nil }
+                try Task.checkCancellation()
+                let image = try decoder.image(at: current.ordinal)
+                try Task.checkCancellation()
+                if let accelerated = decoder.hardwareAccelerated {
+                    stateLock.lock()
+                    hardware[file.url] = accelerated
+                    stateLock.unlock()
+                }
+                return image
+            }
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            stateLock.lock()
+            let message = "\(key) · \(stamp.segment) · \(error.localizedDescription)"
+            if !problems.contains(message) { problems.append(message) }
+            checked.removeValue(forKey: file.url)
+            stateLock.unlock()
+            throw error
         }
     }
 }
@@ -631,6 +698,7 @@ private final class ElementaryDecoder {
         if buffer(at: ordinal) == nil {
             if ordinal < next || ordinal > next + 45 || session == nil { try restart(at: ordinal) }
             while next < count && buffer(at: ordinal) == nil {
+                try Task.checkCancellation()
                 try submit(next)
                 next += 1
             }

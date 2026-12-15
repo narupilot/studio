@@ -64,7 +64,21 @@ struct RouteMarker: Identifiable, Equatable {
     static let fps = 20.0
     static let speedGap = 226.8...244.8
     private(set) var duration = 480.0
-    private(set) var time = 0.0
+    @ObservationIgnored var moved:((Double)->Void)?
+    var panelError:String?
+    private(set) var time = 0.0 { didSet {moved?(time)} }
+    func refineDuration(_ end:Double){
+        guard end.isFinite,end>0,end != duration else{return}
+        let old=duration
+        duration=end
+        func trim(_ r:ClosedRange<Double>)->ClosedRange<Double>{
+            if r==0...old {return 0...end}
+            return min(end,r.lowerBound)...min(end,r.upperBound)
+        }
+        analysis=trim(analysis);output=trim(output);loop=loop.map(trim)
+        viewport=trim(viewport)
+        if time>end {seek(end)}
+    }
     private var storedViewport: ClosedRange<Double> = 0...480
     var viewport: ClosedRange<Double> {
         get { storedViewport }

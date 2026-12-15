@@ -194,7 +194,12 @@ struct ExportSheet: View {
         let scene = StudioScene(items: model.items, drive: clock.drive, duration: clock.duration)
         let settings = StudioMovieSettings(url: url, range: start...end, fps: fps, height: height, codec: codec, quality: quality)
         submit(url.lastPathComponent) { progress in
-            try await StudioMovieExporter.write(scene: scene, settings: settings, progress: progress)
+            let ready=try await scene.drive?.prepared(in:settings.range)
+            if let ready,settings.range.upperBound>ready.duration+0.001 {
+                throw DriveFailure("출력 범위가 확인된 주행 길이를 초과합니다. 종료 시각을 확인하세요.")
+            }
+            let frozen=StudioScene(items:scene.items,drive:ready,duration:scene.duration)
+            try await StudioMovieExporter.write(scene:frozen, settings:settings, progress:progress)
         }
         dismiss()
     }

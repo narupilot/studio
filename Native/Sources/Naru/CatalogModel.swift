@@ -417,7 +417,8 @@ struct CatalogRecord: Identifiable, Codable {
     func statusText(_ id: Int) -> String {
         guard let r = records[id] else { return "" }
         if !r.connected { return "연결 끊김" }
-        return r.indexed ? "준비됨" : "색인 대기"
+        if r.integrity == .damaged {return "무결성 오류"}
+        return r.completeness == .partial ? "일부 누락" : "열기 가능"
     }
     func count(_ scope: CatalogScope) -> Int {
         records.values.filter { matches($0, scope) }.count

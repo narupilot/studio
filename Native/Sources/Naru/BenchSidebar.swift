@@ -32,7 +32,8 @@ struct BenchSidebar: View {
                             Label(group, systemImage: "folder").font(.system(size: 12, weight: .semibold))
                         }
                     }
-                    if groups.isEmpty { Text("검색 결과가 없습니다.").font(.caption).foregroundStyle(.secondary) }
+                    if clock.drive?.pendingSignals == true { Text(clock.panelError ?? "그래프를 열면 신호를 불러옵니다.").font(.caption) }
+                    else if groups.isEmpty { Text("검색 결과가 없습니다.").font(.caption).foregroundStyle(.secondary) }
                 }
             }
         }

@@ -8,7 +8,7 @@ private struct AnalysisRequest: Hashable {
     let transform: AnalysisTransform
     let start: Double
     let end: Double
-    let driveID: ObjectIdentifier?
+    let planID: ObjectIdentifier?
 }
 
 private struct AnalysisResult {
@@ -29,15 +29,20 @@ struct AnalysisPanel: View {
     @State private var result = AnalysisResult()
     @State private var loading = false
     @State private var notice: String?
+    @State private var failure: String?
+    @State private var frozenRange: ClosedRange<Double>?
+    @State private var prepared: DriveData?
+    @State private var preparedPlan: ObjectIdentifier?
 
     private var paths: [String] { clock.drive?.paths ?? BenchSignal.all.map(\.path) }
     private var request: AnalysisRequest {
-        AnalysisRequest(path: path, other: other, comparison: comparison, transform: transform,
-                        start: clock.analysis.lowerBound, end: clock.analysis.upperBound,
-                        driveID: clock.drive.map { ObjectIdentifier($0) })
+        let range = frozenRange ?? clock.analysis
+        return AnalysisRequest(path: path, other: other, comparison: comparison, transform: transform,
+                               start: range.lowerBound, end: range.upperBound,
+                               planID: clock.drive.map{ObjectIdentifier($0.plan)})
     }
 
-    nonisolated private static func load(_ request: AnalysisRequest, drive: DriveData?) -> AnalysisResult {
+    nonisolated private static func load(_ request: AnalysisRequest, drive: DriveData?, comparisonDrive: DriveData?) -> AnalysisResult {
         guard !request.path.isEmpty, request.end >= request.start else { return AnalysisResult() }
         let range = request.start...request.end
         func read(_ path: String, source: DriveData?) -> [AnalysisPoint] {
@@ -65,10 +70,10 @@ struct AnalysisPanel: View {
                 else { offset = 2 }
                 return AnalysisPoint(t: p.t, value: p.value + offset)
             }
-        } else if request.comparison && drive?.comparison == nil {
+        } else if request.comparison && comparisonDrive == nil {
             raw = []
         } else {
-            raw = read(request.path, source: request.comparison ? drive?.comparison : drive)
+            raw = read(request.path, source: request.comparison ? comparisonDrive : drive)
         }
         let points = AnalysisEngine.transform(raw, request.transform)
         let second = AnalysisEngine.transform(read(request.other, source: drive), request.transform)
@@ -123,7 +128,10 @@ struct AnalysisPanel: View {
                 Text("선택 안 함").tag("")
                 ForEach(paths, id: \.self) { Text($0).tag($0) }
             }
-            if loading { ProgressView().controlSize(.small) }
+            if loading { ProgressView("분석 구간 준비 중").controlSize(.small) }
+            if let failure {
+                Text(failure).font(.callout).foregroundStyle(.red)
+            }
             if let stats = result.stats {
                 Grid(alignment: .leading, horizontalSpacing: 20, verticalSpacing: 5) {
                     GridRow {
@@ -151,7 +159,7 @@ struct AnalysisPanel: View {
                     Button("신호 CSV") { export(false) }
                     Button("스펙트럼 CSV") { export(true) }.disabled(result.spectrum.isEmpty)
                 }
-            } else if !loading {
+            } else if !loading && failure == nil {
                 Text("선택 구간에 분석 가능한 샘플이 없습니다.").foregroundStyle(.secondary)
             }
             if let notice { Text(notice).font(.caption).foregroundStyle(.secondary) }
@@ -159,15 +167,48 @@ struct AnalysisPanel: View {
         }
         .padding(20)
         .frame(minWidth: 490, idealWidth: 560, minHeight: 440, idealHeight: 510)
-        .onAppear { if path.isEmpty { path = paths.contains(initialPath) ? initialPath : (paths.first ?? "") } }
+        .onAppear {
+            if frozenRange == nil { frozenRange = clock.analysis }
+            if path.isEmpty { path = paths.contains(initialPath) ? initialPath : (paths.first ?? "") }
+        }
         .task(id: current) {
-            guard !current.path.isEmpty else { return }
+            guard !current.path.isEmpty, frozenRange != nil else { return }
             loading = true
-            let work = Task.detached(priority: .userInitiated) { Self.load(current, drive: drive) }
-            let value = await withTaskCancellationHandler(operation: { await work.value }, onCancel: { work.cancel() })
-            guard !Task.isCancelled else { return }
-            result = value
-            loading = false
+            failure = nil
+            notice = nil
+            result = AnalysisResult()
+            let range = current.start...current.end
+            do {
+                // Playback may replace the live snapshot as segments advance. Keep the
+                // prepared interval for all analyses within this sheet.
+                if preparedPlan != current.planID {
+                    prepared = nil
+                    preparedPlan = current.planID
+                }
+                if prepared == nil, let drive {
+                    let snapshot = try await drive.prepared(in: range)
+                    try Task.checkCancellation()
+                    guard !snapshot.pendingSignals else {
+                        failure = "분석 구간의 신호 준비가 완료되지 않았습니다."
+                        loading = false
+                        return
+                    }
+                    prepared = snapshot
+                }
+                let snapshot = prepared
+                let otherSnapshot = snapshot?.comparison
+                let work = Task.detached(priority: .userInitiated) {
+                    Self.load(current, drive: snapshot, comparisonDrive: otherSnapshot)
+                }
+                let value = await withTaskCancellationHandler(operation: { await work.value }, onCancel: { work.cancel() })
+                guard !Task.isCancelled else { return }
+                result = value
+                loading = false
+            } catch {
+                guard !Task.isCancelled else { return }
+                failure = "분석 구간 준비 실패 · " + error.localizedDescription
+                loading = false
+            }
         }
     }
 

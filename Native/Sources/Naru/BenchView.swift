@@ -13,6 +13,9 @@ struct BenchView: View {
             }
         }
         .background(Color(nsColor: .windowBackgroundColor))
+        #if DEBUG
+        .onAppear {LoadMetrics.bench()}
+        #endif
         .alert("작업 공간", isPresented: Binding(get: { model.notice != nil }, set: { if !$0 { model.notice = nil } })) {
             Button("확인", role: .cancel) { model.notice = nil }
         } message: { Text(model.notice ?? "") }
@@ -127,7 +130,11 @@ private struct BenchPanelView: View {
                 .onTapGesture { model.select(id) }
                 Divider()
                 Group {
-                    switch panel.kind {
+                    if panel.kind != .camera && (panel.kind != .map || clock.drive?.readyTimes != true),let message=clock.panelError {
+                        Text(message).font(.caption).foregroundStyle(.secondary)
+                    } else if panel.kind != .camera && (panel.kind == .map ? clock.drive?.readyTimes == false : clock.drive?.pendingSignals == true) {
+                        ProgressView(panel.kind == .map ? "경로 준비 중":"신호 준비 중").controlSize(.small)
+                    } else {switch panel.kind {
                     case .camera:
                         if clock.drive == nil && panel.cameraState != .live {
                             ContentUnavailableView(panel.cameraState.title, systemImage: panel.cameraState.icon,
@@ -158,6 +165,7 @@ private struct BenchPanelView: View {
                     case .map:
                         if clock.gpsMissing {ContentUnavailableView("GPS 없음",systemImage:"location.slash")}
                         else {RouteMap(clock:clock)}
+                    }
                     }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)

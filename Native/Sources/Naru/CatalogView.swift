@@ -78,7 +78,7 @@ struct CatalogThumbnail: View {
 }
 
 enum CatalogAction: String, Identifiable {
-    case tags = "태그 편집", collection = "모음에 추가", info = "정보", index = "색인 생성", compare = "주행 비교", remove = "라이브러리에서 제거"
+    case tags = "태그 편집", collection = "모음에 추가", info = "정보", index = "무결성 검증", compare = "주행 비교", remove = "라이브러리에서 제거"
     var id: Self { self }
 }
 struct CatalogRequest: Identifiable {
@@ -247,7 +247,7 @@ struct CatalogView: View {
     }
     private func statusColor(_ id: Int) -> Color {
         guard let r = model.records[id] else { return .secondary }
-        return !r.connected ? .orange : r.indexed ? .green : .yellow
+        return !r.connected || r.completeness == .partial ? .orange : r.integrity == .damaged ? .red : .green
     }
     private var gallery: some View {
         let ids = model.visible

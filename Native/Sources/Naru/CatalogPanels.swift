@@ -93,7 +93,6 @@ struct CatalogInspector: View {
                     status("영상", record.video ? "있음" : "확인 필요", good: record.video)
                     status("오디오", record.audio ? "있음" : "없음", good: record.audio)
                     status("GPS", record.gps ? "기록됨" : (record.indexed ? "유효 위치 없음" : "미확인"), good: record.gps)
-                    status("색인", record.indexed ? "완료" : "대기 중", good: record.indexed)
                     status("무결성", record.integrity.rawValue, good: record.integrity == .verified)
                     status("동기화", record.sync.rawValue, good: record.sync == .synced)
                     status("완전성", record.completeness.rawValue, good: record.completeness == .complete)

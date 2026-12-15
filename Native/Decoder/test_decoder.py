@@ -6,6 +6,7 @@ import sqlite3
 import struct
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import capnp
 import zstandard
@@ -70,6 +71,60 @@ class DecoderTests(unittest.TestCase):
                 self.assertEqual(meta["originNS"], "10000000000")
                 self.assertEqual(meta["duration"], "4.0")
                 self.assertEqual(json.loads(meta["incompleteSegments"]), [7])
+
+    def test_timing_and_full_share_origin_without_reordering(self):
+        car_event, car = self.event(13_000_000_000, "carState")
+        car.vEgo = 12.5
+        cam_event, cam = self.event(11_000_000_000, "narrowRoadEncodeIdx")
+        cam.segmentNum, cam.segmentId, cam.frameId = 4, 2, 99
+        cam.timestampSof = 10_900_000_000
+        gps_event, gps = self.event(12_000_000_000, "gpsLocationExternal")
+        gps.hasFix, gps.latitude, gps.longitude = True, 37.5, 127.0
+        model_event, _ = self.event(12_500_000_000, "modelV2")
+        zero_event, _ = self.event(0, "carState")
+        overflow_event, _ = self.event(2**63, "carState")
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            log = root / "events.zst"
+            log.write_bytes(zstandard.ZstdCompressor().compress(b"".join(
+                event.to_bytes() for event in
+                [car_event, cam_event, gps_event, model_event, zero_event, overflow_event]
+            )))
+            manifest = [{"path": str(log), "segment": 4}]
+            full, timing = root / "full.sqlite", root / "timing.sqlite"
+            decoder.process(manifest, full, origin_ns=12_000_000_000)
+            with patch.object(decoder, "numeric_plan", side_effect=AssertionError("numeric work")),                  patch.object(decoder, "model_lines", side_effect=AssertionError("geometry work")):
+                decoder.process(manifest, timing, timing=True, origin_ns=12_000_000_000)
+            with sqlite3.connect(full) as a, sqlite3.connect(timing) as b:
+                for db in (a, b):
+                    meta = dict(db.execute("SELECT key,value FROM meta"))
+                    self.assertEqual(meta["originNS"], "12000000000")
+                    self.assertEqual(meta["segmentStartNS"], "11000000000")
+                    self.assertEqual(meta["endNS"], "13000000000")
+                    self.assertEqual(meta["invalidTimestampCount"], "2")
+                    self.assertEqual(meta["timestampRegressionCount"], "1")
+                    self.assertEqual(db.execute("SELECT t,monoNS FROM frames").fetchone(), (-1.1, 10_900_000_000))
+                    self.assertEqual(db.execute("SELECT t,monoNS FROM gps").fetchone(), (0.0, 12_000_000_000))
+                for table in ("frames", "encoding", "gps"):
+                    self.assertEqual(a.execute("SELECT * FROM " + table).fetchall(),
+                                     b.execute("SELECT * FROM " + table).fetchall())
+                self.assertGreater(a.execute("SELECT count(*) FROM samples").fetchone()[0], 0)
+                for table in ("samples", "geometry", "can_frames", "signals"):
+                    self.assertEqual(b.execute("SELECT count(*) FROM " + table).fetchone()[0], 0)
+
+    def test_origin_validation_and_no_valid_timestamps(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            event, _ = self.event(0, "carState")
+            log = root / "zero.zst"
+            log.write_bytes(zstandard.ZstdCompressor().compress(event.to_bytes()))
+            manifest = [{"path": str(log), "segment": 0}]
+            for origin in (-1, 2**63, True):
+                with self.assertRaises(ValueError):
+                    decoder.process(manifest, root / "bad.sqlite", origin_ns=origin)
+            with self.assertRaisesRegex(ValueError, "valid timestamps"):
+                decoder.process(manifest, root / "bad.sqlite", timing=True)
+            self.assertFalse((root / "bad.sqlite").exists())
 
     def test_dbc_endianness_mux_and_sign(self):
         with tempfile.TemporaryDirectory() as directory:

@@ -3,6 +3,37 @@ import Foundation
 @testable import Naru
 
 @MainActor struct SessionTests {
+    @Test func openBeforeReadingLogsAndSupersedeSeek() async throws {
+        let root=FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at:root,withIntermediateDirectories:true)
+        defer {try? FileManager.default.removeItem(at:root)}
+        let catalog=CatalogModel(live:true,storageURL:root.appendingPathComponent("library"))
+        let input=root.appendingPathComponent("drive")
+        for n in [0,1,1000] {
+            let dir=input.appendingPathComponent("trip--\(n)")
+            try FileManager.default.createDirectory(at:dir,withIntermediateDirectories:true)
+            try Data("not a log".utf8).write(to:dir.appendingPathComponent("rlog.zst"))
+        }
+        let ids=try await catalog.ingest(input,copy:false)
+        let s=Session(catalog:catalog)
+        s.open(ids)
+        #expect(s.space == .bench)
+        #expect(s.clock.drive?.readyTimes == false)
+        #expect(s.clock.drive?.indexes.isEmpty == true)
+        #expect(s.clock.duration>=60000)
+        let initial=s.preparation
+        s.clock.seek(90)
+        let obsolete=s.preparation
+        s.clock.seek(60005)
+        #expect(initial?.isCancelled == true)
+        #expect(obsolete?.isCancelled == true)
+        #expect(s.clock.time==60005)
+        s.space = .library
+        s.refresh()
+        await s.preparation?.value
+        #expect(s.clock.panelError == nil && s.error == nil)
+    }
+
     @Test func switchAndRecover() {
         let s=Session()
         s.open([2])

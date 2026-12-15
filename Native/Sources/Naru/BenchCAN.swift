@@ -86,7 +86,7 @@ private enum BenchCANReader {
         var db: OpaquePointer?
         guard sqlite3_open_v2(index.path, &db, SQLITE_OPEN_READONLY, nil) == SQLITE_OK else {
             sqlite3_close(db)
-            return BenchCANPage(error: "CAN 색인을 열 수 없습니다.")
+            return BenchCANPage(error: "CAN 데이터를 열 수 없습니다.")
         }
         defer { sqlite3_close(db) }
         sqlite3_progress_handler(db, 10_000, { _ in Task<Never, Never>.isCancelled ? 1 : 0 }, nil)
@@ -99,7 +99,7 @@ private enum BenchCANReader {
         """
         var statement: OpaquePointer?
         guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK else {
-            return BenchCANPage(error: "이 주행에는 CAN 프레임 색인이 없습니다.")
+            return BenchCANPage(error: "현재 구간에 CAN 프레임이 없습니다.")
         }
         defer { sqlite3_finalize(statement) }
         let normalized = query.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
@@ -145,12 +145,26 @@ struct BenchCANPanel: View {
     }
     var body: some View {
         VStack(alignment: .leading, spacing: 7) {
+            HStack(spacing: 5) {
+                Label("현재 세그먼트", systemImage: "square.stack.3d.up")
+                    .font(.caption).foregroundStyle(.secondary)
+                    .help(clock.drive?.index?.lastPathComponent ?? "현재 구간의 CAN 데이터")
+                Spacer(minLength: 0)
+                if loading || clock.drive?.pendingSignals == true {
+                    ProgressView().controlSize(.mini)
+                }
+            }
             HStack {
                 Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
                 TextField("주소, 버스, 데이터 검색", text: $query).textFieldStyle(.roundedBorder)
             }
             if clock.drive?.index == nil {
-                ContentUnavailableView("CAN 데이터 없음", systemImage: "list.bullet.rectangle")
+                if clock.drive?.pendingSignals == true {
+                    Text("현재 구간의 CAN 데이터 준비 중").font(.caption).foregroundStyle(.secondary)
+                    Spacer(minLength: 0)
+                } else {
+                    ContentUnavailableView("CAN 데이터 없음", systemImage: "list.bullet.rectangle")
+                }
             } else if let error = page.error {
                 Text(error).font(.caption).foregroundStyle(.secondary)
                 Spacer(minLength: 0)
@@ -195,7 +209,10 @@ struct BenchCANPanel: View {
         }
         .padding(8)
         .onChange(of: query) { _, _ in cursors = [0] }
-        .onChange(of: clock.drive?.index) { _, _ in cursors = [0] }
+        .onChange(of: clock.drive?.index) { _, _ in
+            cursors = [0]
+            page = BenchCANPage()
+        }
         .task(id: request) {
             let current = request
             guard let index = current.index else { page = BenchCANPage(); loading = false; return }
@@ -205,7 +222,7 @@ struct BenchCANPanel: View {
                 BenchCANReader.page(index: index, query: current.query, after: current.after)
             }
             let result = await withTaskCancellationHandler(operation: { await work.value }, onCancel: { work.cancel() })
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled, request == current else { return }
             page = result
             loading = false
         }

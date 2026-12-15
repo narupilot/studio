@@ -273,6 +273,8 @@ class Index:
         self.count = 0
         self.paths = set()
         self.incomplete = []
+        self.invalid_timestamps = 0
+        self.regressions = 0
 
     def sample(self, path, ts, value):
         self.samples.append((path, value, ts))
@@ -295,12 +297,13 @@ class Index:
             self.can.clear()
         self.db.commit()
 
-    def finish(self, dbc):
+    def finish(self, dbc, origin_ns=None, timing=False):
         self.flush()
         if self.low is None:
-            raise ValueError("No Cereal events found")
+            raise ValueError("No Cereal events with valid timestamps found")
+        origin = self.low if origin_ns is None else origin_ns
         for table in ("samples", "frames", "gps", "can_frames"):
-            self.db.execute(f"UPDATE {table} SET t=(ts-?)/1000000000.0", (self.low,))
+            self.db.execute(f"UPDATE {table} SET t=(ts-?)/1000000000.0", (origin,))
             self.db.execute(f"ALTER TABLE {table} RENAME COLUMN ts TO monoNS")
         self.db.executescript("""
         CREATE INDEX samples_path_time ON samples(path,t);
@@ -313,8 +316,11 @@ class Index:
             (path, dbc.units.get(".".join(path.split(".")[-2:]), "")) for path in sorted(self.paths)
         ))
         self.db.executemany("INSERT INTO meta VALUES(?,?)", [
-            ("originNS", str(self.low)), ("endNS", str(self.high)),
+            ("originNS", str(origin)), ("segmentStartNS", str(self.low)), ("endNS", str(self.high)),
             ("duration", str((self.high - self.low) / 1e9)),
+            ("timingOnly", "1" if timing else "0"),
+            ("invalidTimestampCount", str(self.invalid_timestamps)),
+            ("timestampRegressionCount", str(self.regressions)),
             ("eventCount", str(self.count)), ("schemaVersion", "1"),
             ("incompleteSegments", json.dumps(self.incomplete)),
         ])
@@ -349,10 +355,12 @@ def model_lines(model):
     return json.dumps(lines, separators=(",",":"))
 
 
-def process(manifest, output, dbc_path=None, full_arrays=False):
+def process(manifest, output, dbc_path=None, full_arrays=False, *, timing=False, origin_ns=None):
+    if origin_ns is not None and (type(origin_ns) is not int or not 0 <= origin_ns <= 2**63 - 1):
+        raise ValueError("Origin must be a nonnegative SQLite-range nanosecond integer")
     schema_path = schema_dir()
     schema = capnp.load(str(schema_path / "log.capnp"), imports=[str(schema_path), str(schema_path / "include")])
-    dbc = DBC(dbc_path)
+    dbc = DBC(None if timing else dbc_path)
     plans = {}
     output = Path(output).resolve()
     output.parent.mkdir(parents=True, exist_ok=True)
@@ -370,6 +378,7 @@ def process(manifest, output, dbc_path=None, full_arrays=False):
             path = Path(entry["path"]).expanduser()
             segment = int(entry["segment"])
             starting_count = index.count
+            previous_ts = None
             with path.open("rb") as compressed, log_stream(compressed) as stream:
                 while True:
                     try:
@@ -384,11 +393,15 @@ def process(manifest, output, dbc_path=None, full_arrays=False):
                         break
                     with schema.Event.from_bytes(frame) as event:
                         ts = int(event.logMonoTime)
-                        if ts > 2**63 - 1:
-                            raise ValueError("Event timestamp exceeds SQLite integer range")
+                        index.count += 1
+                        if ts <= 0 or ts > 2**63 - 1:
+                            index.invalid_timestamps += 1
+                            continue
+                        if previous_ts is not None and ts < previous_ts:
+                            index.regressions += 1
+                        previous_ts = ts
                         index.low = ts if index.low is None else min(index.low, ts)
                         index.high = ts if index.high is None else max(index.high, ts)
-                        index.count += 1
                         try:
                             service = str(event.which())
                         except capnp.KjException:
@@ -407,20 +420,24 @@ def process(manifest, output, dbc_path=None, full_arrays=False):
                                     db.execute("INSERT OR IGNORE INTO meta VALUES(?,?)", (key, value[:200]))
                         if service in CAMERAS:
                             idx = getattr(event, service)
+                            sof, eof = int(idx.timestampSof), int(idx.timestampEof)
                             db.execute("INSERT INTO encoding VALUES(?,?,?,?,?,?)",
                                        (CAMERAS[service],int(idx.segmentNum),int(idx.segmentId),ts,
-                                        int(idx.timestampSof),int(idx.timestampEof)))
-                            if not idx.timestampSof:
+                                        sof if sof <= 2**63 - 1 else None, eof if eof <= 2**63 - 1 else None))
+                            if not sof or sof > 2**63 - 1:
                                 db.execute("INSERT OR IGNORE INTO meta VALUES('captureFallback','1')")
-                            capture = int(idx.timestampSof) or ts
-                            if capture > 2**63 - 1:
                                 capture = ts
+                            else:
+                                capture = sof
                             index.frames.append((CAMERAS[service], int(idx.segmentNum), int(idx.segmentId), int(idx.frameId), capture))
                         elif service in GPS:
                             loc = getattr(event, service)
                             lat, lon = float(loc.latitude), float(loc.longitude)
                             if loc.hasFix and math.isfinite(lat) and math.isfinite(lon) and -90 <= lat <= 90 and -180 <= lon <= 180:
                                 index.gps.append((lat, lon, ts))
+                        elif timing:
+                            # Timing pass keeps metadata, camera indexes and GPS only.
+                            continue
                         elif service in ("can", "sendcan"):
                             for packet in getattr(event, service):
                                 address, bus, data = int(packet.address), int(packet.src), bytes(packet.dat)
@@ -449,7 +466,7 @@ def process(manifest, output, dbc_path=None, full_arrays=False):
                         if len(index.frames) + len(index.gps) + len(index.can) >= BATCH:
                             index.flush()
             print(f"Indexed segment {segment}", file=sys.stderr, flush=True)
-        index.finish(dbc)
+        index.finish(dbc, origin_ns=origin_ns, timing=timing)
         db.close()
         db = None
         os.replace(tmp, output)
@@ -466,12 +483,14 @@ def main():
     parser.add_argument("output")
     parser.add_argument("dbc", nargs="?")
     parser.add_argument("--full-arrays", action="store_true", help="Index up to 64 numeric / 16 struct list elements instead of 3 / 4")
+    parser.add_argument("--timing", action="store_true", help="Index bounds, metadata, camera timing and GPS without samples, CAN or geometry")
+    parser.add_argument("--origin-ns", type=int, help="Canonical monotonic nanosecond origin for relative times")
     args = parser.parse_args()
     try:
         manifest = json.loads(Path(args.manifest).read_text())
         if not isinstance(manifest, list) or not manifest:
             raise ValueError("Manifest must be a nonempty array")
-        process(manifest, args.output, args.dbc, args.full_arrays)
+        process(manifest, args.output, args.dbc, args.full_arrays, timing=args.timing, origin_ns=args.origin_ns)
         return 0
     except (OSError, ValueError, KeyError, TypeError, sqlite3.Error, capnp.KjException, zstandard.ZstdError) as exc:
         print(f"Decoder: {exc}", file=sys.stderr, flush=True)

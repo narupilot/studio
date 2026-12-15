@@ -10,7 +10,7 @@ extension FocusedValues {
     @State var catalog=CatalogModel(live:!Self.review,storageURL:Self.reviewStorage)
     static var reviewStorage:URL? {
         #if DEBUG
-        if CommandLine.arguments.contains("--check-route"){
+        if (CommandLine.arguments.contains("--check-route") || CommandLine.arguments.contains("--measure-open")){
             return FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         }
         #endif
@@ -96,13 +96,15 @@ struct Shell:View {
             if s.catalog.isLive {UpdateCenter.shared.register(s)}
             #if DEBUG
             if CommandLine.arguments.contains("--review"){ Review.run(s,window,jobs) }
-            if CommandLine.arguments.contains("--check-route"){ RouteReview.start(s,window) }
+            if (CommandLine.arguments.contains("--check-route") || CommandLine.arguments.contains("--measure-open")){ RouteReview.start(s,window) }
             #endif
         })
         .alert("naru studio",isPresented:Binding(get:{s.error != nil},set:{if !$0{s.error=nil}})){
             Button("확인"){s.error=nil}
         } message:{Text(s.error ?? "")}
+        .onChange(of:s.wantsSignals){_,_ in s.refresh()}
         .onChange(of:s.space){_,next in
+            s.refresh()
             if next == .library {s.clock.pause()}
             if next != .studio {s.studio.clean=false}
         }
@@ -130,10 +132,6 @@ struct Shell:View {
                     UpdateNotice()
                     if let message=s.catalog.storageError {
                         Label(message,systemImage:"exclamationmark.triangle").foregroundStyle(.orange).padding(6)
-                    } else if let job=s.loading, job.task != nil {
-                        HStack { ProgressView().controlSize(.small);Text(job.name);Spacer();Button("취소"){job.task?.cancel()} }.padding(6)
-                    } else if let drive=s.clock.drive,s.space != .library,!drive.hasCaptureMapping || drive.metadata["incompleteSegments"] != "[]" {
-                        Label("기록 일부 누락 또는 시간 대응 미확인 · Workbench 데이터 메뉴에서 세부 정보 확인",systemImage:"exclamationmark.triangle").font(.caption).padding(4)
                     }
                 }
                 .navigationTitle("naru studio")
@@ -157,7 +155,7 @@ struct Shell:View {
                         if active == .bench && !s.opened.isEmpty {
                             Menu("배치",systemImage:"rectangle.split.3x1"){
                                 ForEach(Array(["카메라","다중 카메라","다중 그래프","영상과 그래프","주행 개요","저장한 배치"].enumerated()),id:\.offset){i,name in
-                                    Button(name){s.bench.preset(i); if let d=s.clock.drive{s.bench.useDrive(d)}}
+                                    Button(name){s.bench.preset(i)}
                                 }
                             }
                             Menu("패널 추가",systemImage:"plus"){
@@ -209,8 +207,26 @@ struct Shell:View {
                 if s.space == .bench {BenchView(model:s.bench,clock:s.clock)}
                 else { StudioCanvas(model:s.studio,clock:s.clock) }
                 Divider()
-                RouteTimeline(clock:s.clock,studio:s.space == .studio)
+                if s.clock.drive?.readyTimes == false && s.clock.panelError == nil {
+                    OpeningTimeline(clock:s.clock)
+                } else {
+                    RouteTimeline(clock:s.clock,studio:s.space == .studio)
+                }
             }
         }
+    }
+}
+
+private struct OpeningTimeline:View {
+    let clock:RouteClock
+    var body:some View {
+        HStack {
+            Button(clock.playing ? "일시 정지":"재생",systemImage:clock.playing ? "pause.fill":"play.fill"){clock.toggle()}
+                .labelStyle(.iconOnly)
+            Text(clock.time,format:.number.precision(.fractionLength(2))).monospacedDigit()
+            Slider(value:Binding(get:{clock.time},set:{clock.seek($0)}),in:0...max(1,clock.duration))
+                .accessibilityLabel("주행 위치")
+            Text("약 \(Int(clock.duration))초").foregroundStyle(.secondary)
+        }.padding(12)
     }
 }

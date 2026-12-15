@@ -10,18 +10,41 @@ struct MediaTests {
         #expect(!coverage.contains { $0.contains(0.5) })
     }
 
-    @Test func malformedVideoDoesNotCreateCoverage() throws {
-        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: folder) }
-        let url = folder.appendingPathComponent("fcamera.hevc")
-        try Data([0, 1, 2, 3]).write(to: url)
+    @Test func loggedMediaIsOpenedOnlyOnDemand() throws {
+        let url = URL(fileURLWithPath: "/missing-naru-test/fcamera.hevc")
         let media = try DriveMedia(files: [SourceFile(url: url, segment: 0, name: "fcamera.hevc")],
-            frames: [FrameStamp(source: "Road", segment: 0, ordinal: 0, t: 0, frameID: 1)])
+            frames: [FrameStamp(source: "Road", segment: 0, ordinal: 0, t: 1, frameID: 1)])
         #expect(!media.synchronized)
-        #expect(media.coverage["Road"]?.isEmpty == true)
-        #expect(!media.issues.isEmpty)
+        #expect(media.issues.isEmpty)
+        #expect(media.coverage["Road"] == [1...1])
         #expect(try media.frame("Road", at: 0) == nil)
+        #expect(media.issues.isEmpty)
+        do {
+            _ = try media.frame("Road", at: 1)
+            Issue.record("Expected the missing source to fail on demand")
+        } catch {}
+        #expect(!media.issues.isEmpty)
+        #expect(!media.synchronized)
+    }
+
+    @Test func estimatesCanBeDisabledWithoutOpeningMedia() throws {
+        let url = URL(fileURLWithPath: "/missing-naru-test/fcamera.hevc")
+        let media = try DriveMedia(files: [SourceFile(url: url, segment: 9, name: "fcamera.hevc")],
+            frames: [], firstSegment: 4, allowEstimates: false)
+        #expect(media.times.isEmpty)
+        #expect(media.duration == 0)
+        #expect(media.issues.allSatisfy { !$0.contains("실패") })
+        #expect(try media.frame("Road", at: 0) == nil)
+    }
+
+    @Test func missingSiblingDoesNotReceiveEstimatedStamps() throws {
+        let road = SourceFile(url: URL(fileURLWithPath: "/missing-naru-test/fcamera.hevc"), segment: 0, name: "fcamera.hevc")
+        let wide = SourceFile(url: URL(fileURLWithPath: "/missing-naru-test/ecamera.hevc"), segment: 0, name: "ecamera.hevc")
+        let media = try DriveMedia(files: [road, wide],
+            frames: [FrameStamp(source: "Road", segment: 0, ordinal: 0, t: 1, frameID: 1)])
+        #expect(media.nearestStamp("Wide", at: 1) == nil)
+        #expect(try media.frame("Wide", at: 1) == nil)
+        #expect(media.issues.allSatisfy { !$0.contains("실패") })
     }
 }
 
