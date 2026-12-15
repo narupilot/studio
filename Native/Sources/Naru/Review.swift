@@ -52,16 +52,19 @@ import SwiftUI
                     for k in 0...5 {
                         let kind:NSEvent.EventType = k==0 ? .leftMouseDown : k==5 ? .leftMouseUp : .leftMouseDragged
                         let point=NSPoint(x:x+min(k,4)*dx/4,y:y+min(k,4)*dy/4)
-                        let event=NSEvent.mouseEvent(with:kind,location:point,modifierFlags:[],timestamp:ProcessInfo.processInfo.systemUptime,windowNumber:w.windowNumber,context:nil,eventNumber:k,clickCount:1,pressure:1)!
+                        let event=NSEvent.mouseEvent(with:kind,location:point,modifierFlags:[],timestamp:ProcessInfo.processInfo.systemUptime,windowNumber:w.windowNumber,context:nil,eventNumber:100*number+k,clickCount:1,pressure:1)!
                         NSApp.postEvent(event,atStart:false)
-                        try await Task.sleep(for:.milliseconds(100))
+                        try await Task.sleep(for:.milliseconds(180))
                         if k>0 && k<5 {try await shot(name)}
                     }
                     print(name,s.studio.selected?.x ?? -1,s.studio.selected?.width ?? -1,s.studio.selected?.rotation ?? -1)
                     fflush(stdout)
                 }
+                try await Task.sleep(for:.milliseconds(350))
                 try await drag("move",605,481,60,0)
+                try await Task.sleep(for:.milliseconds(350))
                 try await drag("resize",755,481,44,0)
+                try await Task.sleep(for:.milliseconds(350))
                 try await drag("rotate",719,533,45,-20)
                 try await shot("result")
                 guard let item=s.studio.selected,item.x>960,item.width>300,abs(item.rotation)>1 else {exit(3)}
@@ -116,9 +119,9 @@ import SwiftUI
                 try await shot("studio")
                 for (k,kind) in [NSEvent.EventType.leftMouseDown,.leftMouseDragged,.leftMouseDragged,.leftMouseUp].enumerated() {
                     let point=NSPoint(x:605+min(k,2)*30,y:465)
-                    if let event=NSEvent.mouseEvent(with:kind,location:point,modifierFlags:[],timestamp:ProcessInfo.processInfo.systemUptime,windowNumber:w.windowNumber,context:nil,eventNumber:k,clickCount:1,pressure:1) {
+                    if let event=NSEvent.mouseEvent(with:kind,location:point,modifierFlags:[],timestamp:ProcessInfo.processInfo.systemUptime,windowNumber:w.windowNumber,context:nil,eventNumber:100*number+k,clickCount:1,pressure:1) {
                         NSApp.postEvent(event,atStart:false)
-                        try await Task.sleep(for:.milliseconds(100))
+                        try await Task.sleep(for:.milliseconds(180))
                     }
                 }
                 print("mouse drag",item.x,s.studio.selected?.x ?? -1)

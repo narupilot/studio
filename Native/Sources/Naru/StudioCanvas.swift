@@ -204,22 +204,22 @@ struct StudioCanvas: View {
                         .frame(width: 9/scale, height: 9/scale)
                         .frame(width: 20/scale, height: 20/scale)
                         .contentShape(Rectangle())
+                        .highPriorityGesture(transformGesture(item: item, handle: handle, scale: scale, origin: origin))
                         .position(x: item.width*p.0, y: item.height*p.1)
-                        .gesture(transformGesture(item: item, handle: handle, scale: scale, origin: origin))
                 }
                 Image(systemName: "arrow.clockwise")
                     .font(.system(size: 11/scale, weight: .semibold))
                     .foregroundStyle(.white)
                     .frame(width: 21/scale, height: 21/scale)
                     .background(.cyan, in: Circle())
+                    .highPriorityGesture(transformGesture(item: item, handle: 8, scale: scale, origin: origin))
                     .position(x: item.width/2, y: -25/scale)
-                    .gesture(transformGesture(item: item, handle: 8, scale: scale, origin: origin))
                 Circle().strokeBorder(.yellow, lineWidth: 1.5/scale)
                     .frame(width: 10/scale, height: 10/scale)
                     .frame(width: 16/scale, height: 16/scale)
                     .contentShape(Rectangle())
+                    .highPriorityGesture(transformGesture(item: item, handle: 9, scale: scale, origin: origin))
                     .position(x: item.width*item.anchorX, y: item.height*item.anchorY)
-                    .gesture(transformGesture(item: item, handle: 9, scale: scale, origin: origin))
             }
         }
         .frame(width: item.width, height: item.height)
@@ -278,24 +278,7 @@ struct StudioCanvas: View {
                         .position(x:geo.size.width/2,y:geo.size.height/2)
                 }.background(.black).clipped()
             } else if item.kind == "그래프" {
-                let now=clock.time
-                let span=item.traceSeconds ?? 30
-                Canvas { ctx,size in
-                    let axis=TimeAxis(range:(now-span)...now,width:size.width)
-                    var trace=Path(), connected=false
-                    for i in 0...400 {
-                        let x=size.width*Double(i)/400
-                        guard let value=sample(item.path,at:axis.time(x)) else {connected=false;continue}
-                        let point=CGPoint(x:x,y:size.height*(0.5-0.48*value/signalMaximum(item.path)))
-                        if connected {trace.addLine(to:point)} else {trace.move(to:point)}
-                        connected=true
-                    }
-                    ctx.stroke(trace,with:.color(tint),lineWidth:3)
-                }.padding(12).clipped()
-                .overlay(alignment:.bottomLeading){
-                    Text(item.path+" · "+signalUnit(item.path)+" · "+String(Int(span))+" s")
-                        .font(.system(size:item.fontSize*0.55,design:.monospaced)).foregroundStyle(tint).padding(8)
-                }
+                traceLayer(item,tint:tint)
             } else if item.kind == "텍스트" {
                 Text(item.name)
                     .font(.system(size: item.fontSize, weight: .semibold))
@@ -337,6 +320,29 @@ struct StudioCanvas: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
         .background(.black.opacity(item.backgroundAlpha ?? 0.62), in: RoundedRectangle(cornerRadius: 16))
         .overlay { if item.outline == true {Rectangle().strokeBorder(tint,lineWidth:3)} }
+    }
+
+    private func traceLayer(_ item:StudioItem,tint:Color)->some View {
+        let now=clock.time
+        let span:Double=item.traceSeconds ?? 30
+        let label:String="\(item.path) · \(signalUnit(item.path)) · \(Int(span)) s"
+        return Canvas { ctx,size in
+            let axis=TimeAxis(range:(now-span)...now,width:size.width)
+            var trace=Path(), connected=false
+            for i in 0...400 {
+                let x:Double=Double(size.width)*Double(i)/400.0
+                guard let value=sample(item.path,at:axis.time(x)) else {connected=false;continue}
+                let y:Double=Double(size.height)*(0.5-0.48*value/signalMaximum(item.path))
+                let point=CGPoint(x:x,y:y)
+                if connected {trace.addLine(to:point)} else {trace.move(to:point)}
+                connected=true
+            }
+            ctx.stroke(trace,with:.color(tint),lineWidth:3)
+        }.padding(12).clipped()
+        .overlay(alignment:.bottomLeading){
+            Text(verbatim:label)
+                .font(.system(size:item.fontSize*0.55,design:.monospaced)).foregroundStyle(tint).padding(8)
+        }
     }
 
     private func signalMaximum(_ path: String) -> Double {
