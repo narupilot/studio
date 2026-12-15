@@ -22,6 +22,9 @@ if [ -d "$SCHEMA/../licenses" ]; then
 else
   set --
 fi
+if [ -n "${NARU_SIGN_IDENTITY:-}" ]; then
+  set -- "$@" --codesign-identity "$NARU_SIGN_IDENTITY"
+fi
 PYINSTALLER_CONFIG_DIR="$OUT/.pyinstaller-config" "$PYTHON" -m PyInstaller \
   --clean --noconfirm --onefile --name naru-decoder --target-architecture arm64 \
   --collect-all capnp --collect-all zstandard \

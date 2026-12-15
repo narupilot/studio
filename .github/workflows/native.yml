@@ -1,0 +1,137 @@
+name: naru studio
+on:
+  push:
+    branches: ['**']
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+defaults:
+  run:
+    working-directory: Native
+jobs:
+  native:
+    runs-on: macos-26
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Toolchain and SDK
+        run: |
+          xcodebuild -version
+          swift --version
+          swiftc -target arm64-apple-macosx26.0 -typecheck GlassProbe.swift
+          bash sparkle.sh
+          python -m pip install -r ../Workers/RLogWorker/requirements-lock.txt
+      - name: Tests
+        run: |
+          python -m unittest discover -s Decoder
+          swift test
+      - name: Native app and window smoke test
+        run: |
+          bash bundle.sh
+          python Decoder/ui_smoke.py
+          cd dist
+          shasum -a 256 naru-studio-*-arm64.zip > SHA256SUMS
+          shasum -a 256 -c SHA256SUMS
+      - uses: actions/upload-artifact@v6
+        with:
+          name: naru-arm64
+          path: |
+            Native/dist/naru-studio-*-arm64.zip
+            Native/dist/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 3
+          overwrite: true
+  official:
+    needs: native
+    if: github.event_name != 'pull_request' && github.repository == 'narupilot/studio' && github.ref == 'refs/heads/main'
+    runs-on: macos-26
+    timeout-minutes: 45
+    concurrency: naru-official
+    environment: official
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: gate
+        run: |
+          publish=$(python3 release.py gate)
+          echo "publish=$publish" >> "$GITHUB_OUTPUT"
+      - uses: actions/download-artifact@v7
+        if: steps.gate.outputs.publish == 'true'
+        with:
+          name: naru-arm64
+          path: Native/dist
+      - uses: actions/setup-python@v6
+        if: steps.gate.outputs.publish == 'true'
+        with:
+          python-version: '3.12'
+      - name: Confirm CI artifact and prepare verified SDK
+        if: steps.gate.outputs.publish == 'true'
+        run: |
+          bash sparkle.sh
+          python -m pip install -r ../Workers/RLogWorker/requirements-lock.txt
+          cd dist
+          shasum -a 256 -c SHA256SUMS
+          ditto -x -k "naru-studio-$(cat ../VERSION)-arm64.zip" .
+          codesign --verify --strict --deep "naru studio.app"
+      - name: Apple signing and notarization when configured
+        if: steps.gate.outputs.publish == 'true'
+        env:
+          DEVELOPER_ID: ${{ secrets.DEVELOPER_ID }}
+          SIGN_P12_BASE64: ${{ secrets.SIGN_P12_BASE64 }}
+          SIGN_P12_PASSWORD: ${{ secrets.SIGN_P12_PASSWORD }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+          REQUIRE_APPLE: ${{ vars.REQUIRE_APPLE }}
+        run: |
+          if [[ -n "$DEVELOPER_ID$SIGN_P12_BASE64$SIGN_P12_PASSWORD$APPLE_ID$APPLE_TEAM_ID$APPLE_APP_SPECIFIC_PASSWORD" || "$REQUIRE_APPLE" == true ]]; then
+            NOTARIZE=1 NARU_SIGN_ZIP="dist/naru-studio-$(cat VERSION)-arm64.zip" bash sign.sh "dist/naru studio.app" --build bash bundle.sh
+            "dist/naru studio.app/Contents/Resources/naru-decoder" --help >/dev/null
+          else
+            echo "Apple signing unavailable. Ed25519 is required."
+          fi
+      - name: Sign archive and appcast with the pinned key
+        if: steps.gate.outputs.publish == 'true'
+        env:
+          SPARKLE_PRIVATE_KEY: ${{ secrets.SPARKLE_PRIVATE_KEY }}
+        run: |
+          umask 077
+          export SIGN_KEY_FILE="$(mktemp)"
+          trap 'rm -f "$SIGN_KEY_FILE"' EXIT
+          printf '%s' "${SPARKLE_PRIVATE_KEY:?Missing Ed25519 secret}" > "$SIGN_KEY_FILE"
+          unset SPARKLE_PRIVATE_KEY
+          python release.py sign
+          cd dist
+          shasum -a 256 naru-studio-*-arm64.zip appcast.xml > SHA256SUMS
+      - name: Publish once and re-download
+        if: steps.gate.outputs.publish == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          v=$(cat VERSION)
+          tag="v$v"
+          zip="naru-studio-$v-arm64.zip"
+          test "$(gh api "repos/$GH_REPO/commits/main" --jq .sha)" = "$GITHUB_SHA"
+          cd dist
+          gh release create "$tag" "$zip" appcast.xml SHA256SUMS --target "$GITHUB_SHA" --latest --generate-notes --notes-file "../Changes/$v.md" --title "naru studio $v"
+          gh release view "$tag" --json isDraft,isPrerelease --jq '[.isDraft,.isPrerelease]|any' | grep -Fx false
+          test "$(gh api "repos/$GH_REPO/git/ref/tags/$tag" --jq .object.sha)" = "$GITHUB_SHA"
+          gh release download "$tag" --dir verified
+          cmp SHA256SUMS verified/SHA256SUMS
+          cd verified
+          shasum -a 256 -c SHA256SUMS
+          ditto -x -k "$zip" .
+          codesign --verify --strict --deep "naru studio.app"
+          test "$(plutil -extract CFBundleShortVersionString raw -o - 'naru studio.app/Contents/Info.plist')" = "$v"

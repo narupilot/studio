@@ -105,7 +105,7 @@ enum StudioGeometry {
     var activeGuidesX: [Double] = []
     var activeGuidesY: [Double] = []
     var toolPan = false
-    var saved = false
+    var saved = true
     var saveError: String?
     private var past: [[StudioItem]] = []
     private var future: [[StudioItem]] = []

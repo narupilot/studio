@@ -28,7 +28,7 @@ enum BenchCameraState: String, Codable, CaseIterable {
         }
     }
 }
-struct BenchPanel: Codable, Identifiable {
+struct BenchPanel: Codable, Identifiable, Equatable {
     var id = UUID()
     var kind: BenchKind
     var source = "Road"
@@ -42,7 +42,7 @@ struct BenchPanel: Codable, Identifiable {
     var panY = 0.0
 }
 
-indirect enum BenchNode: Codable {
+indirect enum BenchNode: Codable, Equatable {
     case leaf(UUID)
     case split(UUID, Bool, Double, BenchNode, BenchNode)
     var ids: [UUID] {
@@ -110,7 +110,11 @@ struct BenchSnapshot: Codable {
         recent = defaults.stringArray(forKey: "bench.recent") ?? []
         preset(0)
     }
+    private var baseline: BenchSnapshot?
+    func markClean() { baseline=BenchSnapshot(root:root,panels:panels) }
+    var dirty:Bool { baseline?.root != root || baseline?.panels != panels }
     func preset(_ index: Int) {
+        defer {markClean()}
         if index == 5, let data = defaults.data(forKey: "bench.saved"),
            let snap = try? JSONDecoder().decode(BenchSnapshot.self, from: data),
            !snap.root.ids.isEmpty, snap.root.ids.allSatisfy({ snap.panels[$0] != nil }) {
@@ -143,7 +147,7 @@ struct BenchSnapshot: Codable {
     }
     func save() {
         if let data = try? JSONEncoder().encode(BenchSnapshot(root: root, panels: panels)) {
-            defaults.set(data, forKey: "bench.saved"); notice = "작업 공간을 저장했습니다."
+            defaults.set(data, forKey: "bench.saved"); markClean(); notice = "작업 공간을 저장했습니다."
         }
     }
     func maximize() {

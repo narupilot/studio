@@ -39,6 +39,9 @@ extension FocusedValues {
 struct StudioCommands:Commands {
     @FocusedValue(\.session) var s
     var body:some Commands {
+        CommandGroup(after:.appInfo) {
+            Button("업데이트 확인…"){UpdateCenter.shared.check()}
+        }
         CommandGroup(after:.newItem) {
             Button("주행 가져오기…"){s?.choose(copy:UserDefaults.standard.bool(forKey:"copyImport"))}.keyboardShortcut("i")
             Button("선택한 주행 열기"){if let s {s.open(s.catalog.selected.sorted())}}
@@ -89,7 +92,7 @@ struct Shell:View {
         .focusedSceneValue(\.session,s)
         .background(WindowReader { window in
             s.jobs=jobs; s.bindKeys(window:window)
-            if s.catalog.isLive {UpdateCenter.shared.checkIfEnabled()}
+            if s.catalog.isLive {UpdateCenter.shared.register(s)}
             #if DEBUG
             if CommandLine.arguments.contains("--review"){ Review.run(s,window,jobs) }
             if CommandLine.arguments.contains("--check-route"){ RouteReview.start(s,window) }

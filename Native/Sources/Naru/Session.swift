@@ -87,6 +87,7 @@ enum Space: String, CaseIterable, Identifiable {
             self.opened=ids;self.title=label
             if second != nil {self.bench.preset(2)}
             self.bench.useDrive(drive)
+            self.bench.markClean()
             self.space = .bench
         }
     }
