@@ -1,0 +1,45 @@
+name: Published app upgrade
+on:
+  workflow_dispatch:
+  workflow_run:
+    workflows: ['naru studio']
+    types: [completed]
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  upgrade:
+    if: github.event_name == 'workflow_dispatch' || (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push' && github.event.workflow_run.head_repository.full_name == github.repository)
+    runs-on: macos-26
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Verify earlier release before launch
+        working-directory: Native
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          latest=$(gh api repos/$GITHUB_REPOSITORY/releases/latest --jq .tag_name)
+          test "$latest" = "v$(cat VERSION)"
+          prior=$(gh release list --exclude-pre-releases --exclude-drafts --limit 50 --json tagName --jq '.[].tagName' | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | grep -vxF "$latest" | sed -n '1p')
+          [[ "$prior" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          echo "EXPECTED_VERSION=${latest#v}" >> "$GITHUB_ENV"
+          dir="$RUNNER_TEMP/upgrade"
+          gh release download "$prior" --dir "$dir"
+          zip="naru-studio-${prior#v}-arm64.zip"
+          (cd "$dir" && shasum -a 256 -c SHA256SUMS)
+          sig=$(python3 -c 'import sys,xml.etree.ElementTree as ET; print(ET.parse(sys.argv[1]).find(".//enclosure").attrib["{http://www.andymatuschak.org/xml-namespaces/sparkle}edSignature"])' "$dir/appcast.xml")
+          swift verify.swift "$dir/$zip" "$sig"
+          ditto -x -k "$dir/$zip" "$dir"
+          codesign --verify --deep --strict "$dir/naru studio.app"
+          test "$(plutil -extract CFBundleShortVersionString raw -o - "$dir/naru studio.app/Contents/Info.plist")" = "${prior#v}"
+      - name: Exercise real Sparkle install and launch
+        run: |
+          swift Native/TestUpgrade.swift
+          codesign --verify --deep --strict "$RUNNER_TEMP/upgrade/naru studio.app"
+      - name: Sparkle diagnostics
+        if: always()
+        run: /usr/bin/log show --last 6m --predicate 'subsystem CONTAINS "Sparkle"' --style compact | tail -40
