@@ -102,6 +102,13 @@ struct BenchInspector: View {
                         }
                     }
                     if clock.drive != nil {
+                        if let drive=clock.drive {
+                            if let frame=drive.media.nearestStamp(panel.source,at:clock.time) {
+                                LabeledContent(drive.hasCaptureMapping ? "프레임 ID" : "미확인 · 프레임", value:String(frame.frameID))
+                                LabeledContent("재생 위치 대비",value:String(format:"%+.1f ms",(frame.t-clock.time)*1000))
+                                    .monospacedDigit().help("시간축에서 고른 프레임과 재생 위치의 차이입니다. 센서 간 절대 오차는 별도 검증이 필요합니다.")
+                            } else {Text("대응 프레임 없음").foregroundStyle(.secondary)}
+                        }
                         Toggle("openpilot 상태 HUD", isOn: Binding(get: { panel.statusHUD == true }, set: { value in
                             if let id = model.selected { model.panels[id]?.statusHUD = value }
                         }))

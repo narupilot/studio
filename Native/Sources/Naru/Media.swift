@@ -32,22 +32,97 @@ func mediaSource(_ name: String) -> String? {
     return ["road": "Road", "wide": "Wide", "driver": "Driver", "qcamera": "QCamera"][s]
 }
 
-/// Serializes access to decoder state. Call frame from a worker thread for playback and export.
+/// Bounded, per-resource exclusive leases. Different URLs may decode concurrently.
+/// A slot remains reserved while its resource is opening or in use.
+/// The resource must not escape the withResource closure.
+final class MediaDecoderPool<Resource: AnyObject>: @unchecked Sendable {
+    private final class Slot {
+        var resource: Resource?
+        var busy = true
+        var used: UInt64 = 0
+    }
+    private let condition = NSCondition()
+    private let limit: Int
+    private let open: (URL) throws -> Resource
+    private let close: (Resource) -> Void
+    private var slots: [URL: Slot] = [:]
+    private var sequence: UInt64 = 0
+
+    init(limit: Int, open: @escaping (URL) throws -> Resource, close: @escaping (Resource) -> Void) {
+        precondition(limit > 0)
+        self.limit = limit
+        self.open = open
+        self.close = close
+    }
+
+    private func acquire(_ url: URL) throws -> (Slot, Resource) {
+        condition.lock()
+        while true {
+            if let slot = slots[url] {
+                if slot.busy { condition.wait(); continue }
+                guard let resource = slot.resource else { condition.wait(); continue }
+                slot.busy = true
+                condition.unlock()
+                return (slot, resource)
+            }
+            if slots.count >= limit {
+                guard let victim = slots.filter({ !$0.value.busy }).min(by: { $0.value.used < $1.value.used }) else {
+                    condition.wait()
+                    continue
+                }
+                // Invalidate only idle resources, before opening their replacement.
+                // Keeping this inside the condition protects the strict live-resource limit.
+                if let resource = victim.value.resource { close(resource) }
+                slots.removeValue(forKey: victim.key)
+            }
+            let slot = Slot()
+            slots[url] = slot
+            condition.unlock()
+            do {
+                let resource = try open(url)
+                condition.lock()
+                slot.resource = resource
+                condition.unlock()
+                return (slot, resource)
+            } catch {
+                condition.lock()
+                slots.removeValue(forKey: url)
+                condition.broadcast()
+                condition.unlock()
+                throw error
+            }
+        }
+    }
+
+    func withResource<T>(for url: URL, _ body: (Resource) throws -> T) throws -> T {
+        let (slot, resource) = try acquire(url)
+        defer {
+            condition.lock()
+            sequence &+= 1
+            slot.used = sequence
+            slot.busy = false
+            condition.broadcast()
+            condition.unlock()
+        }
+        return try body(resource)
+    }
+}
+
+/// Call frame from a worker thread for playback and export.
 final class DriveMedia: @unchecked Sendable {
     let duration: Double
     let coverage: [String: [ClosedRange<Double>]]
     let times: [Double]
     let synchronized: Bool
-    private let lock = NSLock()
+    private let hardwareLock = NSLock()
+    private let pool = MediaDecoderPool<MediaDecoder>(limit: 4, open: { try MediaDecoder(url: $0) }, close: { $0.close() })
     private let files: [String: [Int: SourceFile]]
     private let stamps: [String: [FrameStamp]]
-    private var decoders: [URL: MediaDecoder] = [:]
-    private var active: [URL] = []
     private var hardware: [URL: Bool] = [:]
     let issues: [String]
     var hardwareAccelerated: Bool? {
-        lock.lock()
-        defer { lock.unlock() }
+        hardwareLock.lock()
+        defer { hardwareLock.unlock() }
         return hardware.isEmpty ? nil : hardware.values.allSatisfy { $0 }
     }
 
@@ -161,7 +236,7 @@ final class DriveMedia: @unchecked Sendable {
         return result
     }
 
-    func frame(_ source: String, at time: Double) throws -> CGImage? {
+    func nearestStamp(_ source:String,at time:Double)->FrameStamp? {
         guard time.isFinite, let key = mediaSource(source), let entries = stamps[key], !entries.isEmpty,
               coverage[key]?.contains(where: { $0.contains(time) }) == true else { return nil }
         // Nearest original timestamp, constrained to the same continuous coverage interval.
@@ -172,27 +247,22 @@ final class DriveMedia: @unchecked Sendable {
         }
         let index = lo == 0 ? 0 : lo == entries.count ? lo - 1 :
             (time - entries[lo - 1].t <= entries[lo].t - time ? lo - 1 : lo)
-        let stamp = entries[index]
+        return entries[index]
+    }
+
+    func frame(_ source: String, at time: Double) throws -> CGImage? {
+        guard let stamp=nearestStamp(source,at:time),let key=mediaSource(source) else{return nil}
         guard let file = files[key]?[stamp.segment] else { return nil }
-        lock.lock()
-        defer { lock.unlock() }
-        let decoder: MediaDecoder
-        if let existing = decoders[file.url] {
-            decoder = existing
-        } else {
-            if active.count >= 4 {
-                let oldest = active.removeFirst()
-                decoders.removeValue(forKey: oldest)?.close()
+        return try pool.withResource(for: file.url) { decoder in
+            guard stamp.ordinal < decoder.count else { throw MediaError.invalid("프레임 인덱스 범위 초과") }
+            let image = try decoder.image(at: stamp.ordinal)
+            if let accelerated = decoder.hardwareAccelerated {
+                hardwareLock.lock()
+                hardware[file.url] = accelerated
+                hardwareLock.unlock()
             }
-            decoder = try MediaDecoder(url: file.url)
-            decoders[file.url] = decoder
+            return image
         }
-        active.removeAll { $0 == file.url }
-        active.append(file.url)
-        guard stamp.ordinal < decoder.count else { throw MediaError.invalid("프레임 인덱스 범위 초과") }
-        let image = try decoder.image(at: stamp.ordinal)
-        if let accelerated = decoder.hardwareAccelerated { hardware[file.url] = accelerated }
-        return image
     }
 }
 
@@ -448,8 +518,16 @@ private final class ElementaryDecoder {
         format = result
     }
 
-    deinit {
-        if let session { VTDecompressionSessionInvalidate(session) }
+    deinit { invalidateSession() }
+
+    private func invalidateSession() {
+        if let session {
+            // The callback uses an unretained decoder reference. Drain pending work before
+            // invalidating the session or allowing this decoder to be released.
+            VTDecompressionSessionWaitForAsynchronousFrames(session)
+            VTDecompressionSessionInvalidate(session)
+        }
+        session = nil
     }
 
     private func createSession() throws {
@@ -479,8 +557,7 @@ private final class ElementaryDecoder {
     }
 
     func close() {
-        if let session { VTDecompressionSessionInvalidate(session) }
-        session = nil
+        invalidateSession()
         next = 0
         cacheLock.lock()
         buffers.removeAll()
@@ -501,8 +578,7 @@ private final class ElementaryDecoder {
     }
 
     private func restart(at ordinal: Int) throws {
-        if let session { VTDecompressionSessionInvalidate(session) }
-        session = nil
+        invalidateSession()
         cacheLock.lock()
         buffers.removeAll()
         cacheLock.unlock()

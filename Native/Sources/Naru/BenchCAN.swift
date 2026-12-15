@@ -17,6 +17,11 @@ struct BenchStatusHUD: View {
         for (title, path) in [("차량 속도", "carState.vEgo"), ("조향각", "carState.steeringAngleDeg"), ("가속도", "carState.aEgo")] where available.contains(path) {
             result.append((title, path))
         }
+        for (label,path) in [("횡제어","carControl.latActive"),("종제어","carControl.longActive"),
+                             ("좌측 방향지시등","carState.leftBlinker"),("우측 방향지시등","carState.rightBlinker"),
+                             ("제동","carState.brakePressed"),("가속 페달","carState.gasPressed")] where available.contains(path) {
+            result.append((label,path))
+        }
         return result
     }
     private func value(_ title: String, _ path: String) -> String {
@@ -25,7 +30,7 @@ struct BenchStatusHUD: View {
     }
     private func formatted(_ title: String, _ path: String, at time: Double) -> String {
         guard let value = drive.value(path, at: time) else { return "—" }
-        if title == "제어 활성" || title == "제어 동작" { return value == 0 ? "꺼짐" : "켜짐" }
+        if ["제어 활성","제어 동작","횡제어","종제어","좌측 방향지시등","우측 방향지시등","제동","가속 페달"].contains(title) { return value == 0 ? "꺼짐" : "켜짐" }
         return String(format: "%.1f %@", value, drive.unit(path))
     }
     var body: some View {
@@ -43,14 +48,16 @@ struct BenchStatusHUD: View {
                 }
             }
         }
+        .accessibilityElement(children:.combine)
         .foregroundStyle(.white)
         .padding(8)
-        .frame(width: 150)
+        .frame(width: 168)
         .background(.black.opacity(0.72), in: RoundedRectangle(cornerRadius: 8))
         .task(id: ObjectIdentifier(drive)) {
+            let paths=fields
             while !Task.isCancelled {
                 let time = clock.time
-                values = Dictionary(uniqueKeysWithValues: fields.map { title, path in
+                values = Dictionary(uniqueKeysWithValues: paths.map { title, path in
                     (path, formatted(title, path, at: time))
                 })
                 do { try await Task.sleep(for: .milliseconds(200)) } catch { return }

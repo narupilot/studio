@@ -27,6 +27,18 @@ import AVFoundation
         let middle=times[times.count/2]
         let result=try await Task.detached{
             print("MODEL",drive.model(at:middle).count)
+            try await withThrowingTaskGroup(of:Void.self) { group in
+                for key in ["Road","Wide","Driver","QCamera"] {
+                    group.addTask {
+                        let stamp=try #require(drive.media.nearestStamp(key,at:middle))
+                        print("TIMING",key,(stamp.t-middle)*1000)
+                        #expect(abs(stamp.t-middle)<0.1)
+                        let image=try drive.media.frame(key,at:middle)
+                        #expect(image != nil)
+                    }
+                }
+                try await group.waitForAll()
+            }
             for key in ["Road","Wide","Driver","QCamera"] {
                 let frame=try drive.media.frame(key,at:middle)
                 print("DECODE",key,frame?.width ?? 0,frame?.height ?? 0)

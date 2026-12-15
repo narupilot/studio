@@ -56,6 +56,19 @@ def sign():
     run(*signer,"--verify",package,sig)
     run("swift","verify.swift",package,sig)
     ET.parse(feed)
+    # These must fail even if the archive is otherwise well formed.
+    import tempfile
+    with tempfile.TemporaryDirectory() as tmp:
+        broken=Path(tmp)/"corrupt.zip"
+        broken.write_bytes(package.read_bytes()[:-32])
+        wrong=("B" if sig[0]=="A" else "A")+sig[1:]
+        for path,signature in [(broken,sig),(package,wrong)]:
+            if subprocess.run(["swift","verify.swift",path,signature]).returncode != 1:
+                raise ValueError("Invalid signature was not rejected")
+        tampered=Path(tmp)/"modified.xml"
+        tampered.write_bytes(feed.read_bytes().replace(b"naru studio",b"wrong title"))
+        if subprocess.run([*signer,"--verify",tampered],capture_output=True).returncode==0:
+            raise ValueError("Invalid appcast was not rejected")
 
 if __name__=="__main__":
     action=sys.argv[1]

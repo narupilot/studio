@@ -231,14 +231,16 @@ private struct BenchCamera: View {
     var panel: BenchPanel
     @Environment(\.displayScale) var scale
     @State private var dragOrigin: CGSize?
+    @State private var nativeSize=CGSize(width:1920,height:1080)
     var body: some View {
         GeometryReader { geo in
-            let base = panel.pixels == true ? (panel.source=="QCamera" ? 40.0 : 120.0)/scale : panel.fill ? max(geo.size.width / 16, geo.size.height / 9) : min(geo.size.width / 16, geo.size.height / 9)
-            let w = base * 16 * panel.zoom
-            let h = base * 9 * panel.zoom
+            let sx=geo.size.width/nativeSize.width, sy=geo.size.height/nativeSize.height
+            let base = panel.pixels == true ? 1/scale : panel.fill ? max(sx,sy) : min(sx,sy)
+            let w = base * nativeSize.width * panel.zoom
+            let h = base * nativeSize.height * panel.zoom
             ZStack {
                 Color.black
-                PlaybackCamera(clock: clock, source: panel.source)
+                PlaybackCamera(clock: clock, source: panel.source, nativeSize:$nativeSize)
                     .frame(width: w, height: h)
                     .position(x: geo.size.width / 2 + panel.panX, y: geo.size.height / 2 + panel.panY)
                 if panel.statusHUD == true, let drive = clock.drive {

@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024" role="img" aria-labelledby="title desc">
+  <title id="title">narupilot</title>
+  <desc id="desc">A small traditional ferry boat floating on two gentle ripples, in ivory and muted jade on deep teal.</desc>
+  <rect width="1024" height="1024" fill="#173E43"/>
+  <g transform="translate(0 -9)">
+    <!-- A shallow wooden ferry, with a softly upturned bow and stern. -->
+    <path d="M207 390 C270 421 354 435 466 438 C611 442 735 413 815 366 C790 433 742 492 675 526 C615 556 553 565 463 565 L363 565 C301 565 249 506 207 390 Z" fill="#F1F0DF"/>
+    <!-- Open gunwale: a single continuous inset, following the hull. -->
+    <path d="M255 421 C331 448 413 456 485 456 C596 456 689 441 769 407 C699 458 601 479 483 478 C383 478 310 459 255 421 Z" fill="#173E43"/>
+    <!-- Calm, broad ripples; no spray or directional wake. -->
+    <path d="M186 610 C247 610 280 584 341 584 C402 584 443 610 512 610 C581 610 622 584 683 584 C744 584 777 610 838 610" fill="none" stroke="#8FC4BA" stroke-width="29" stroke-linecap="round"/>
+    <path d="M283 695 C328 695 366 675 411 675 C456 675 478 695 512 695 C546 695 568 675 613 675 C658 675 696 695 741 695" fill="none" stroke="#669F98" stroke-width="23" stroke-linecap="round"/>
+  </g>
+</svg>

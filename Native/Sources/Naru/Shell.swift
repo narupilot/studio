@@ -37,10 +37,11 @@ extension FocusedValues {
     }
 }
 struct StudioCommands:Commands {
+    @ObservedObject private var updates=UpdateCenter.shared
     @FocusedValue(\.session) var s
     var body:some Commands {
         CommandGroup(after:.appInfo) {
-            Button("업데이트 확인…"){UpdateCenter.shared.check()}
+            Button(updates.actionTitle){updates.check()}.disabled(!updates.actionable)
         }
         CommandGroup(after:.newItem) {
             Button("주행 가져오기…"){s?.choose(copy:UserDefaults.standard.bool(forKey:"copyImport"))}.keyboardShortcut("i")
@@ -126,6 +127,7 @@ struct Shell:View {
         } detail:{
             detail
                 .safeAreaInset(edge:.top,spacing:0) {
+                    UpdateNotice()
                     if let message=s.catalog.storageError {
                         Label(message,systemImage:"exclamationmark.triangle").foregroundStyle(.orange).padding(6)
                     } else if let job=s.loading, job.task != nil {

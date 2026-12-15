@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024" role="img" aria-labelledby="title desc">
+  <title id="title">naru studio</title>
+  <desc id="desc">The narupilot ferry with a play-button sail and a telemetry wave.</desc>
+  <rect width="1024" height="1024" fill="#173E43"/>
+  <g transform="translate(0 12)">
+    <path d="M414 164 C414 143 435 131 453 142 L630 246 C648 257 648 280 630 291 L453 395 C435 406 414 394 414 373 Z" fill="#B6EAD9"/>
+    <path d="M207 390 C270 421 354 435 466 438 C611 442 735 413 815 366 C790 433 742 492 675 526 C615 556 553 565 463 565 L363 565 C301 565 249 506 207 390 Z" fill="#F1F0DF"/>
+    <path d="M255 421 C331 448 413 456 485 456 C596 456 689 441 769 407 C699 458 601 479 483 478 C383 478 310 459 255 421 Z" fill="#173E43"/>
+    <path d="M186 624 C247 624 280 598 341 598 C402 598 443 624 512 624 C581 624 622 598 683 598 C744 598 777 624 838 624" fill="none" stroke="#8FC4BA" stroke-width="31" stroke-linecap="round"/>
+    <path d="M229 732 C300 732 330 681 396 681 C480 681 534 792 616 792 C686 792 720 726 795 726" fill="none" stroke="#56E6D6" stroke-width="26" stroke-linecap="round"/>
+  </g>
+</svg>

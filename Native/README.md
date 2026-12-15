@@ -34,3 +34,7 @@ VERSION이 유일한 원본이다. 0.x.y는 개발 중인 공식 버전이다. G
 Sparkle 2.11.0을 사용한다. 이전 ZIP 다운로드 코드는 제거했다. official 환경의 SPARKLE_PRIVATE_KEY는 키체인 계정 studio.narupilot.app의 전용 Ed25519 키와 대응한다. 공개키는 sparkle.pub에 있다. 패키지와 피드 서명이 모두 필수이며 검증 실패 만료를 비활성화했다. 동일 앱 식별자와 공식 arm64 다운로드 경로, 상위 버전만 허용한다. 자동 교체와 재시작은 Sparkle이 담당한다.
 
 Apple 서명용 official 환경 Secret은 DEVELOPER_ID, SIGN_P12_BASE64, SIGN_P12_PASSWORD, APPLE_ID, APPLE_TEAM_ID, APPLE_APP_SPECIFIC_PASSWORD다. Developer ID Application 인증서와 개인 키가 들어 있는 암호화된 p12를 사용한다. 첫 공증 배포 전에 환경 변수 REQUIRE_APPLE=true를 지정해 인증서 누락 시 배포를 차단한다. 임시 키체인에서 PyInstaller와 앱 내부 코드를 서명하고 공증, 스테이플 후 Ed25519로 배포한다. Apple 인증 전 빌드는 임시 코드 서명을 사용한다.
+
+## 브랜드 자산
+
+앱 아이콘은 [narupilot 조직의 프로필 원본](https://github.com/narupilot/.github/blob/687a62884fb74b946e418b3c398c5aa6a509f30e/profile/assets/narupilot.svg)을 사용한다. 원본 narupilot.svg는 보존한다. Studio.svg는 선체와 선체 안쪽 경로를 그대로 사용하고 재생 기호를 돛으로, 하단 물결을 신호 파형으로 표현한다. AppIcon.swift에서 macOS 아이콘 여백, 마스크 및 해상도만 적용한다.

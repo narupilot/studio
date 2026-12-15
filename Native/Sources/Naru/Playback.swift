@@ -67,9 +67,10 @@ struct RealTrack:View {
 struct PlaybackCamera:View {
     let clock:RouteClock
     let source:String
+    @Binding var nativeSize:CGSize
     var body:some View {
         if let drive=clock.drive {
-            LiveCamera(clock:clock,source:source,drive:drive)
+            LiveCamera(clock:clock,source:source,drive:drive,nativeSize:$nativeSize)
                 .id("\(ObjectIdentifier(drive))-\(source)")
         } else {
             #if DEBUG
@@ -84,11 +85,16 @@ private struct LiveCamera:View {
     let clock:RouteClock
     let source:String
     let drive:DriveData
+    @Binding var nativeSize:CGSize
     @State private var pump=CameraPump()
     var body:some View {
         ZStack {
             Color.black
-            if let frame=pump.frame { Image(decorative:frame,scale:1).resizable().scaledToFit() }
+            if let frame=pump.frame {
+                Image(decorative:frame,scale:1).resizable().scaledToFit()
+                    .onChange(of:CGSize(width:frame.width,height:frame.height),initial:true){_,size in nativeSize=size}
+                    .accessibilityElement().accessibilityLabel(source+" 카메라")
+            }
             else {Text(pump.status).foregroundStyle(.white)}
         }.onChange(of:clock.time,initial:true){_,t in pump.seek(t,source:source,drive:drive)}
     }

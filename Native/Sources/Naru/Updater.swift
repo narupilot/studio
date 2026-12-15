@@ -45,6 +45,18 @@ enum UpdateStage:String {
     @Published var message=""
     @Published var version=""
     @Published var automatic=true
+    @Published var notes=""
+    @Published private(set) var canCheck=false
+    private var observation:NSKeyValueObservation?
+    var actionable:Bool {pending != nil || canCheck}
+    var actionTitle:String {
+        switch stage {
+        case .failed:return "다시 시도"
+        case .ready:return "지금 설치하고 재시작"
+        case .blocked:return "설치 재개"
+        default:return "업데이트 확인…"
+        }
+    }
     private var controller:SPUStandardUpdaterController?
     private var pending:(()->Void)?
     private let windows=NSHashTable<Session>.weakObjects()
@@ -54,6 +66,9 @@ enum UpdateStage:String {
         guard controller==nil,Bundle.main.bundleIdentifier=="studio.narupilot.app" else{return}
         let c=SPUStandardUpdaterController(startingUpdater:false,updaterDelegate:self,userDriverDelegate:nil)
         controller=c
+        observation=c.updater.observe(\.canCheckForUpdates,options:[.initial,.new]){[weak self] updater,_ in
+            Task { @MainActor in self?.canCheck=updater.canCheckForUpdates }
+        }
         c.startUpdater()
         automatic=c.updater.automaticallyChecksForUpdates
         if automatic && c.updater.canCheckForUpdates {c.updater.checkForUpdatesInBackground()}
@@ -74,7 +89,8 @@ enum UpdateStage:String {
             pending=nil;stage = .installing;action();return
         }
         guard let controller else {stage = .failed;message="앱 번들에서 실행하세요.";return}
-        if controller.updater.canCheckForUpdates {stage = .checking;message=""}
+        guard controller.updater.canCheckForUpdates else{return}
+        stage = .checking;message=""
         controller.checkForUpdates(nil)
     }
     private func waitForSave(){
@@ -91,6 +107,7 @@ enum UpdateStage:String {
     }
     func updater(_ updater:SPUUpdater,didFindValidUpdate item:SUAppcastItem){
         version=item.displayVersionString;stage = .available;message=""
+        notes=String((item.itemDescription ?? "").prefix(1800))
     }
     func updaterDidNotFindUpdate(_ updater:SPUUpdater,error:Error){stage = .current;message=""}
     func updater(_ updater:SPUUpdater,willDownloadUpdate item:SUAppcastItem,with request:NSMutableURLRequest){stage = .downloading}
@@ -98,7 +115,9 @@ enum UpdateStage:String {
     func updater(_ updater:SPUUpdater,willInstallUpdate item:SUAppcastItem){stage = .installing}
     func updater(_ updater:SPUUpdater,willInstallUpdateOnQuit item:SUAppcastItem,immediateInstallationBlock handler:@escaping ()->Void)->Bool {
         stage = .ready;version=item.displayVersionString
-        return false
+        notes=String((item.itemDescription ?? "").prefix(1800))
+        pending=handler
+        return true
     }
     func updater(_ updater:SPUUpdater,shouldPostponeRelaunchForUpdate item:SUAppcastItem,untilInvokingBlock handler:@escaping ()->Void)->Bool {
         guard busy else{return false}
@@ -107,11 +126,24 @@ enum UpdateStage:String {
     func updaterShouldRelaunchApplication(_ updater:SPUUpdater)->Bool { !busy }
     func updater(_ updater:SPUUpdater,didAbortWithError error:Error){
         if (error as NSError).code==1001 && (error as NSError).domain==SUSparkleErrorDomain {stage = .current;return}
-        stage = .failed;message=error.localizedDescription
+        pending=nil;stage = .failed;message=error.localizedDescription
     }
     func userDidCancelDownload(_ updater:SPUUpdater){stage = .idle;message=""}
 }
 
+struct UpdateNotice:View {
+    @ObservedObject private var center=UpdateCenter.shared
+    var body:some View {
+        if center.stage == .ready || center.stage == .blocked {
+            HStack {
+                Label("naru studio "+center.version+" · "+center.stage.rawValue,systemImage:center.stage.icon)
+                Spacer()
+                SettingsLink {Text("변경 사항")}
+                Button(center.actionTitle){center.check()}
+            }.font(.callout).padding(6)
+        }
+    }
+}
 struct UpdateSettings:View {
     @ObservedObject private var center=UpdateCenter.shared
     var body:some View {
@@ -119,6 +151,9 @@ struct UpdateSettings:View {
         Label(center.stage.rawValue,systemImage:center.stage.icon)
         Text("설치 버전 \(center.installed)" + (center.version.isEmpty ? "" : " → "+center.version)).monospacedDigit()
         if !center.message.isEmpty {Text(center.message).font(.caption).fixedSize(horizontal:false,vertical:true)}
-        Button(center.stage == .failed ? "다시 시도" : center.stage == .blocked ? "설치 재개" : "업데이트 확인…"){center.check()}
+        if !center.notes.isEmpty {
+            ScrollView {Text(center.notes).font(.callout).textSelection(.enabled)}.frame(maxHeight:130)
+        }
+        Button(center.actionTitle){center.check()}.disabled(!center.actionable)
     }
 }
