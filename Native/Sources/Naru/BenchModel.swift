@@ -208,7 +208,10 @@ struct BenchSignal: Identifiable {
     var id: String { path }
     @MainActor static func available(_ clock: RouteClock) -> [Self] {
         guard let drive = clock.drive else { return all }
-        return drive.paths.map { path in
+        return drive.browserSignals
+    }
+    static func descriptors(_ drive:DriveData) -> [Self] {
+        drive.paths.map { path in
             let parts = path.components(separatedBy: ".")
             let known = all.first { $0.path == path }
             return Self(path: path, title: known?.title ?? parts.last ?? path,

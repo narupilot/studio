@@ -43,10 +43,12 @@ private func stringColumn(_ row:OpaquePointer,_ index:Int32)->String {
 }
 
 @Observable final class DriveData: @unchecked Sendable {
+    @ObservationIgnored @MainActor lazy var browserSignals=BenchSignal.descriptors(self)
     let sourceURLs:[URL]
     let paths:[String]
     let gps:[GPSPoint]
     let media:DriveMedia
+    var hasCaptureMapping:Bool {media.synchronized && metadata["captureFallback"] == nil}
     let duration:Double
     let metadata:[String:String]
     let units:[String:String]
@@ -186,7 +188,7 @@ enum DriveLoader {
             try fm.createDirectory(at:dir,withIntermediateDirectories:true)
             let manifest=try JSONSerialization.data(withJSONObject:logs.map{["path":$0.url.path,"segment":$0.segment] as [String:Any]},options:.sortedKeys)
             var hash=SHA256()
-            hash.update(data:Data("index-5".utf8))
+            hash.update(data:Data("index-6".utf8))
             hash.update(data:manifest)
             for url in logs.map(\.url)+[dbc].compactMap({$0}){
                 let v=try url.resourceValues(forKeys:[.fileSizeKey,.contentModificationDateKey])

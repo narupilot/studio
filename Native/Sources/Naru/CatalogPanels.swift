@@ -71,11 +71,18 @@ struct CatalogInspector: View {
                         .onAppear { nameDraft = model.name(id) }
                         .onChange(of: id) { _, newID in nameDraft = model.name(newID) }
                         .onChange(of: nameFocused) { _, focused in if !focused { commitName(id) } }
-                    detail("촬영 일시", model.dateText(id))
+                    detail("기록 / 파일 일시", model.dateText(id))
                     detail("길이", model.durationText(id))
                     detail("크기", "\(Int(model.size(id))) MB")
-                    detail("해상도", "1920 × 1080")
-                    detail("프레임 속도", "20 fps")
+                    if let w=record.width,let h=record.height {detail("해상도","\(w) × \(h)")}
+                    if let fps=record.fps,fps>0 {detail("프레임 속도",String(format:"%.2f fps",fps))}
+                    if let info=record.logDetails {
+                        if let v=info["deviceType"] {detail("기기",v)}
+                        if let v=info["carFingerprint"] {detail("차량",v)}
+                        if let v=info["version"] {detail("버전",v)}
+                        if let v=info["gitBranch"] {detail("브랜치",v)}
+                        if let v=info["gitCommit"] {detail("커밋",String(v.prefix(12)))}
+                    }
                     Toggle("삭제 보호", isOn: Binding(
                         get: { model.records[id]?.protected ?? false },
                         set: { value in model.update([id]) { $0.protected = value } }
@@ -83,9 +90,9 @@ struct CatalogInspector: View {
                     Divider()
                     Text("상태").font(.headline)
                     status("원본 연결", record.connected ? "연결됨" : "연결 끊김", good: record.connected)
-                    status("영상", record.video ? "정상" : "확인 필요", good: record.video)
+                    status("영상", record.video ? "있음" : "확인 필요", good: record.video)
                     status("오디오", record.audio ? "있음" : "없음", good: record.audio)
-                    status("GPS", record.gps ? "기록됨" : "기록 없음", good: record.gps)
+                    status("GPS", record.gps ? "기록됨" : (record.indexed ? "유효 위치 없음" : "미확인"), good: record.gps)
                     status("색인", record.indexed ? "완료" : "대기 중", good: record.indexed)
                     status("무결성", record.integrity.rawValue, good: record.integrity == .verified)
                     status("동기화", record.sync.rawValue, good: record.sync == .synced)
@@ -212,7 +219,7 @@ struct CatalogActionSheet: View {
                             VStack(alignment: .leading, spacing: 8) {
                                 CatalogThumbnail(id: id, url: model.videoURL(id), live: model.isLive)
                                 Text(model.name(id)).font(.headline)
-                                Text("촬영 · " + model.dateText(id))
+                                Text("기록 / 파일 · " + model.dateText(id))
                                 Text("길이 · " + model.durationText(id))
                                 Text("상태 · " + model.statusText(id))
                                 Text("크기 · \(Int(model.size(id))) MB")

@@ -15,7 +15,7 @@ import AVFoundation
         try await catalog.verify(ids)
         let files=catalog.files(id)
         let drive=try await DriveLoader.load(files)
-        print("REAL files",files.count,"duration",drive.duration,"signals",drive.paths.count,"frames",drive.media.times.count,"GPS",drive.gps.count,"meta",drive.metadata)
+        print("REAL files",files.count,"duration",drive.duration,"signals",drive.paths.count,"frames",drive.media.times.count,"GPS",drive.gps.count,"events",drive.metadata["eventCount"] ?? "—")
         #expect(drive.paths.contains("carState.vEgo"))
         let speed=drive.points("carState.vEgo",in:0...drive.duration)
         #expect(!speed.isEmpty)

@@ -16,7 +16,7 @@ enum CatalogScope: String, CaseIterable, Identifiable {
 }
 
 enum CatalogColumn: String, CaseIterable, Identifiable {
-    case name = "주행 이름", date = "촬영 일시", duration = "길이", size = "크기", status = "상태"
+    case name = "주행 이름", date = "기록 / 파일 일시", duration = "길이", size = "크기", status = "상태"
     var id: Self { self }
     var defaultWidth: CGFloat {
         switch self {
@@ -68,6 +68,7 @@ struct CatalogRecord: Identifiable, Codable {
     var width: Int? = nil
     var height: Int? = nil
     var fps: Double? = nil
+    var logDetails: [String:String]? = nil
     var manuallyDisconnected: Bool? = nil
 }
 
@@ -392,6 +393,7 @@ struct CatalogRecord: Identifiable, Codable {
         return duration(id) * (2.1 + Double(id % 5) * 0.17)
     }
     func durationText(_ id: Int) -> String {
+        if live && duration(id)<=0 {return "미확인"}
         let s = Int(duration(id))
         if s >= 3600 { return String(format: "%d:%02d:%02d", s / 3600, s / 60 % 60, s % 60) }
         return String(format: "%d:%02d", s / 60, s % 60)
@@ -428,7 +430,7 @@ struct CatalogRecord: Identifiable, Codable {
         let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
         return records.values.filter { r in
             matches(r, scope) && (collection == nil || r.collections.contains(collection!)) &&
-            (q.isEmpty || name(r.id).localizedCaseInsensitiveContains(q) || filename(r.id).localizedCaseInsensitiveContains(q) || r.tags.contains { $0.localizedCaseInsensitiveContains(q) })
+            (q.isEmpty || name(r.id).localizedCaseInsensitiveContains(q) || filename(r.id).localizedCaseInsensitiveContains(q) || r.logDetails?.values.contains(where: { $0.localizedCaseInsensitiveContains(q) }) == true || r.tags.contains { $0.localizedCaseInsensitiveContains(q) })
         }.map(\.id).sorted { a, b in
             if grouped && dayKey(a) != dayKey(b) {
                 return ascending ? dayKey(a) < dayKey(b) : dayKey(a) > dayKey(b)

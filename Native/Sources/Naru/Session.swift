@@ -80,7 +80,8 @@ enum Space: String, CaseIterable, Identifiable {
             self.catalog.setDuration(drive.duration,for:first)
             self.catalog.update([first]){r in
                 r.indexed=true;r.gps = !drive.gps.isEmpty;r.video = !drive.media.coverage.isEmpty
-                r.sync=drive.media.synchronized ? .synced : .pending
+                r.sync=drive.hasCaptureMapping ? .synced : .pending
+                r.logDetails=drive.metadata.filter { ["deviceType","version","gitCommit","gitBranch","carFingerprint"].contains($0.key) }
                 if (drive.metadata["incompleteSegments"] ?? "[]") != "[]" {r.completeness = .partial}
             }
             self.opened=ids;self.title=label

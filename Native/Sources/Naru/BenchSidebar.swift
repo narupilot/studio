@@ -10,6 +10,7 @@ struct BenchSidebar: View {
         return BenchSignal.available(clock).filter { q.isEmpty || "\($0.path) \($0.title) \($0.unit)".localizedCaseInsensitiveContains(q) }
     }
     var body: some View {
+        let groups=Dictionary(grouping:filtered,by: \.group)
         VStack(alignment: .leading, spacing: 10) {
             Label("신호 탐색기", systemImage: "sidebar.left").font(.headline)
             TextField("신호 검색", text: $model.search).textFieldStyle(.roundedBorder)
@@ -19,19 +20,19 @@ struct BenchSidebar: View {
                         signalSection("즐겨찾기", paths: model.favorites, icon: "star")
                         signalSection("최근 사용", paths: model.recent, icon: "clock")
                     }
-                    ForEach(Array(Set(filtered.map(\.group))).sorted(), id: \.self) { group in
+                    ForEach(groups.keys.sorted(), id: \.self) { group in
                         DisclosureGroup(isExpanded: Binding(
                             get: { !model.search.isEmpty || expanded.contains(group) },
                             set: { value in
                                 if value { expanded.insert(group) } else { expanded.remove(group) }
                             }
                         )) {
-                            ForEach(filtered.filter { $0.group == group }) { signal in row(signal) }
+                            ForEach(groups[group] ?? []) { signal in row(signal) }
                         } label: {
                             Label(group, systemImage: "folder").font(.system(size: 12, weight: .semibold))
                         }
                     }
-                    if filtered.isEmpty { Text("검색 결과가 없습니다.").font(.caption).foregroundStyle(.secondary) }
+                    if groups.isEmpty { Text("검색 결과가 없습니다.").font(.caption).foregroundStyle(.secondary) }
                 }
             }
         }

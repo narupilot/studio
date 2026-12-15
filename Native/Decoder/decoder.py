@@ -395,11 +395,23 @@ def process(manifest, output, dbc_path=None, full_arrays=False):
                             continue
                         if not event.valid:
                             continue
+                        if service in ("initData", "carParams"):
+                            fields = ("deviceType", "version", "gitCommit", "gitBranch") if service == "initData" else ("carFingerprint",)
+                            payload = getattr(event, service)
+                            for key in fields:
+                                try:
+                                    value = str(getattr(payload, key)).strip()
+                                except (capnp.KjException, UnicodeError, AttributeError):
+                                    continue
+                                if value and value != "unknown":
+                                    db.execute("INSERT OR IGNORE INTO meta VALUES(?,?)", (key, value[:200]))
                         if service in CAMERAS:
                             idx = getattr(event, service)
                             db.execute("INSERT INTO encoding VALUES(?,?,?,?,?,?)",
                                        (CAMERAS[service],int(idx.segmentNum),int(idx.segmentId),ts,
                                         int(idx.timestampSof),int(idx.timestampEof)))
+                            if not idx.timestampSof:
+                                db.execute("INSERT OR IGNORE INTO meta VALUES('captureFallback','1')")
                             capture = int(idx.timestampSof) or ts
                             if capture > 2**63 - 1:
                                 capture = ts

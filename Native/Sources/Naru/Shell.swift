@@ -127,8 +127,8 @@ struct Shell:View {
                         Label(message,systemImage:"exclamationmark.triangle").foregroundStyle(.orange).padding(6)
                     } else if let job=s.loading, job.task != nil {
                         HStack { ProgressView().controlSize(.small);Text(job.name);Spacer();Button("취소"){job.task?.cancel()} }.padding(6)
-                    } else if let drive=s.clock.drive,s.space != .library,!drive.media.synchronized || drive.metadata["incompleteSegments"] != "[]" {
-                        Label("기록 일부 누락 또는 시간 대응 미확인 · 데이터 메뉴에서 세부 정보 확인",systemImage:"exclamationmark.triangle").font(.caption).padding(4)
+                    } else if let drive=s.clock.drive,s.space != .library,!drive.hasCaptureMapping || drive.metadata["incompleteSegments"] != "[]" {
+                        Label("기록 일부 누락 또는 시간 대응 미확인 · Workbench 데이터 메뉴에서 세부 정보 확인",systemImage:"exclamationmark.triangle").font(.caption).padding(4)
                     }
                 }
                 .navigationTitle("naru studio")
@@ -173,7 +173,7 @@ struct Shell:View {
                             Menu("데이터",systemImage:"externaldrive"){
                                 Button("DBC 불러오기…"){s.selectDBC()}
                                 if let drive=s.clock.drive {
-                                    Text(drive.media.synchronized ? "인코딩 인덱스 연결" : "동기화 미확인")
+                                    Text(drive.hasCaptureMapping ? "인코딩 인덱스 연결" : "동기화 미확인")
                                     ForEach(drive.media.issues,id:\.self){issue in Text(issue)}
                                     ForEach(drive.metadata.keys.sorted(),id:\.self){key in
                                         Text(key+" · "+(drive.metadata[key] ?? ""))

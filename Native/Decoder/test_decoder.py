@@ -25,6 +25,8 @@ class DecoderTests(unittest.TestCase):
         return event, event.init(service, 1) if service == "can" else event.init(service)
 
     def test_stream_index(self):
+        init, info = self.event(10_000_000_000, "initData")
+        info.version = "test-version"
         e1, car = self.event(10_000_000_000, "carState")
         car.vEgo = 12.5
         e2, cam = self.event(11_000_000_000, "narrowRoadEncodeIdx")
@@ -47,7 +49,7 @@ class DecoderTests(unittest.TestCase):
             root = Path(directory)
             log = root / "synthetic.zst"
             log.write_bytes(zstandard.ZstdCompressor().compress(
-                b"".join(e.to_bytes() for e in [e1, e2, e3, e4, e5]) + b"\x00\x00"
+                b"".join(e.to_bytes() for e in [init, e1, e2, e3, e4, e5]) + b"\x00\x00"
             ))
             dbc = root / "synthetic.dbc"
             dbc.write_text('BO_ 123 TEST: 2 ECU\n SG_ Speed : 0|8@1+ (0.5,1) [0|255] "km/h" ECU\n')
@@ -64,6 +66,7 @@ class DecoderTests(unittest.TestCase):
                 self.assertEqual(db.execute("SELECT value FROM samples WHERE path='modelV2.position.x.2'").fetchone(), (3.0,))
                 self.assertIsNone(db.execute("SELECT value FROM samples WHERE path='modelV2.position.x.3'").fetchone())
                 meta = dict(db.execute("SELECT key,value FROM meta"))
+                self.assertEqual(meta["version"], "test-version")
                 self.assertEqual(meta["originNS"], "10000000000")
                 self.assertEqual(meta["duration"], "4.0")
                 self.assertEqual(json.loads(meta["incompleteSegments"]), [7])

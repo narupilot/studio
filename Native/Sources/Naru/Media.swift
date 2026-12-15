@@ -66,6 +66,12 @@ final class DriveMedia: @unchecked Sendable {
         var ranges: [String: [ClosedRange<Double>]] = [:]
         var problems: [String] = []
         let firstSegment = mapped.values.flatMap { $0.keys }.min() ?? 0
+        var frameIndex: [String: [Int: [FrameStamp]]] = [:]
+        for frame in frames where frame.t.isFinite && frame.t >= 0 && frame.ordinal >= 0 {
+            if let key = mediaSource(frame.source) {
+                frameIndex[key, default: [:]][frame.segment, default: []].append(frame)
+            }
+        }
         for (source, segments) in mapped {
             var accepted: [FrameStamp] = []
             for segment in segments.keys.sorted() {
@@ -78,10 +84,7 @@ final class DriveMedia: @unchecked Sendable {
                     problems.append("\(source) · \(segment) · \(error.localizedDescription)")
                     continue
                 }
-                var values = frames.filter {
-                    mediaSource($0.source) == source && $0.segment == segment &&
-                    $0.t.isFinite && $0.t >= 0 && $0.ordinal >= 0
-                }.sorted { $0.ordinal < $1.ordinal }
+                var values = (frameIndex[source]?[segment] ?? []).sorted { $0.ordinal < $1.ordinal }
                 if frames.isEmpty {
                     // Media-only playback uses local presentation time. Raw streams have no clock,
                     // so their 20 fps cadence is an explicit estimate and synchronization stays pending.
@@ -398,7 +401,7 @@ private final class ElementaryDecoder {
     private let cacheLock = NSLock()
     private var buffers: [Int: CVPixelBuffer] = [:]
     private var next = 0
-    private let context = CIContext(options: [.cacheIntermediates: false])
+    private static let context = CIContext(options: [.cacheIntermediates: false])
     var count: Int { index.units.count }
     var presentationTimes: [Double?] { index.pts }
     private(set) var hardwareAccelerated: Bool?
@@ -544,7 +547,7 @@ private final class ElementaryDecoder {
         }
         guard let pixel = buffer(at: ordinal) else { throw MediaError.invalid("요청한 프레임이 디코딩되지 않았습니다.") }
         let ci = CIImage(cvPixelBuffer: pixel)
-        guard let image = context.createCGImage(ci, from: ci.extent) else { throw MediaError.invalid("이미지 변환 실패") }
+        guard let image = Self.context.createCGImage(ci, from: ci.extent) else { throw MediaError.invalid("이미지 변환 실패") }
         return image
     }
 }
