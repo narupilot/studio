@@ -1,5 +1,6 @@
 #if DEBUG
 import AppKit
+import AVFoundation
 import QuartzCore
 
 /// UI lifecycle timestamps and the next window display tick are separate measurements.
@@ -17,8 +18,87 @@ import QuartzCore
         links = [:]; seen = []; framePresented = false
         started = CACurrentMediaTime()
     }
+    static var elapsedSinceOpen:String { started.map(elapsed) ?? "—" }
+    static func signpost(_ name:String) {
+        guard let start=started,seen.insert(name).inserted else{return}
+        print("stage_\(name)_ms=\(elapsed(start))")
+    }
     static func bench() { mark("bench") }
     static func frame() { mark("frame") }
+    private(set) static var last:[String:FrameStamp] = [:]
+    private(set) static var receipts:[String:[(wall:Double, t:Double, skew:Double)]] = [:]
+    private static var renderers=NSMapTable<NSString,AVSampleBufferVideoRenderer>.strongToWeakObjects()
+    static func register(_ renderer:AVSampleBufferVideoRenderer,key:String) {
+        renderers.setObject(renderer,forKey:key as NSString)
+    }
+    // Debug-only end-to-end check. Compare the visible NV12 planes of the
+    // paused renderer against a fresh decode of the selected source ordinal.
+    // Padding bytes can differ even for two identical visible images.
+    nonisolated private static func pixels(_ pixel: CVPixelBuffer) -> Data? {
+        guard CVPixelBufferGetPixelFormatType(pixel) == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+              CVPixelBufferGetPlaneCount(pixel) == 2,
+              CVPixelBufferLockBaseAddress(pixel, .readOnly) == kCVReturnSuccess else { return nil }
+        defer { CVPixelBufferUnlockBaseAddress(pixel, .readOnly) }
+        var result = Data()
+        for plane in 0..<2 {
+            guard let address = CVPixelBufferGetBaseAddressOfPlane(pixel, plane) else { return nil }
+            let width = CVPixelBufferGetWidthOfPlane(pixel, plane) * (plane + 1)
+            let stride = CVPixelBufferGetBytesPerRowOfPlane(pixel, plane)
+            guard stride >= width else { return nil }
+            for y in 0..<CVPixelBufferGetHeightOfPlane(pixel, plane) {
+                result.append(address.advanced(by: y * stride).assumingMemoryBound(to: UInt8.self), count: width)
+            }
+        }
+        return result
+    }
+    static func checkPausedFrame(_ drive: DriveData, key: String, time: Double) async throws {
+        guard let renderer = renderers.object(forKey: key as NSString),
+              let stamp = drive.media.nearestStamp(key, at: time) else { throw DriveFailure("표시 프레임 없음") }
+        let original = try await Task.detached {
+            let isolated = try DriveMedia(files: drive.plan.files.filter { $0.segment == stamp.segment },
+                                          frames: [stamp], partialTiming: true)
+            guard let buffer = try isolated.pixelBuffer(key, at: stamp.t),
+                  let data = pixels(buffer) else { throw DriveFailure("원본 프레임 대조 실패") }
+            return data
+        }.value
+        let stop = CACurrentMediaTime() + 1
+        repeat {
+            if let pixel = renderer.displayedPixelBuffer(), pixels(pixel) == original {
+                print("Renderer pixels PASS", key, stamp.segment, stamp.ordinal)
+                return
+            }
+            try await Task.sleep(for: .milliseconds(20))
+        } while CACurrentMediaTime() < stop
+        throw DriveFailure("마지막으로 탐색한 시각과 화면의 프레임이 다릅니다.")
+    }
+    static func systemReport(_ key:String) async {
+        guard let renderer=renderers.object(forKey:key as NSString) else{return}
+        if let m=await renderer.videoPerformanceMetrics {
+            print(key,"AVFoundation total",m.totalNumberOfFrames,"dropped",m.numberOfDroppedFrames,
+                  "corrupt",m.numberOfCorruptedFrames)
+        }
+        print(key,"paused pixel",renderer.displayedPixelBuffer() != nil,"status",renderer.status.rawValue)
+    }
+    private(set) static var submissions:[String:[(t:Double,lead:Double)]] = [:]
+    static func submit(_ source:String,stamp:FrameStamp,now:Double) {
+        guard started != nil else{return}
+        mark("enqueue")
+        if recording {submissions[source,default:[]].append((stamp.t,stamp.t-now))}
+    }
+    static var recording=false
+    private(set) static var scenes:[(wall:Double,t:Double)] = []
+    static func sceneDelivered(at time:Double) {
+        if recording {scenes.append((CACurrentMediaTime(),time))}
+    }
+    static func delivered(_ source:String,stamp:FrameStamp,now:Double) {
+        guard started != nil else{return}
+        last[source]=stamp
+        if recording {receipts[source,default:[]].append((CACurrentMediaTime(),stamp.t,stamp.t-now))}
+    }
+    static func ready(_ data:DriveData) {
+        if data.readyTimes {mark("timing")}
+        if !data.partial {mark("window")}
+    }
 
     private static func elapsed(_ start: CFTimeInterval) -> String {
         String(format: "%.2f", (CACurrentMediaTime() - start) * 1000)

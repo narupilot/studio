@@ -104,6 +104,10 @@ private struct BenchPanelView: View {
     var clock: RouteClock
     var id: UUID
     @State private var edge: BenchEdge?
+    private func resetCamera(fill:Bool) {
+        model.panels[id]?.zoom=1;model.panels[id]?.panX=0;model.panels[id]?.panY=0
+        model.panels[id]?.pixels=false;model.panels[id]?.fill=fill
+    }
     var body: some View {
         GeometryReader { geometry in
         if let panel = model.panels[id] {
@@ -112,7 +116,27 @@ private struct BenchPanelView: View {
                     Image(systemName: "line.3.horizontal").foregroundStyle(.secondary)
                         .onDrag { NSItemProvider(object: ("bench-panel:" + id.uuidString) as NSString) }
                     Image(systemName: panel.kind.icon).foregroundStyle(model.selected == id ? Color.accentColor : .secondary)
-                    Text(panel.kind.title).font(.system(size: 12, weight: .semibold)).lineLimit(1)
+                    if panel.kind == .camera {
+                        Menu {
+                            Picker("카메라",selection:Binding(get:{panel.source},set:{source in
+                                model.panels[id]?.source=source
+                                model.panels[id]?.zoom=1
+                                model.panels[id]?.panX=0;model.panels[id]?.panY=0
+                            })) {
+                                ForEach(Capture.names,id:\.self) {name in
+                                    Text(name).tag(name)
+                                }
+                            }.pickerStyle(.inline)
+                            Divider()
+                            Button("화면에 맞춤"){resetCamera(fill:false)}
+                            Button("화면 채우기"){resetCamera(fill:true)}
+                            Button("실제 픽셀"){resetCamera(fill:false);model.panels[id]?.pixels=true}
+                            Toggle("주행 상태 표시",isOn:Binding(get:{panel.statusHUD==true},set:{model.panels[id]?.statusHUD=$0}))
+                        } label:{Text(panel.source).fontWeight(.semibold)}
+                        .menuStyle(.borderlessButton).fixedSize().help("카메라와 화면 비율")
+                    } else {
+                        Text(panel.kind.title).font(.system(size:12,weight:.semibold)).lineLimit(1)
+                    }
                     Spacer(minLength: 2)
                     Button { model.select(id); model.maximize() } label: {
                         Image(systemName: model.maximized == id ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right")
@@ -124,8 +148,8 @@ private struct BenchPanelView: View {
                 }
                 .buttonStyle(.plain)
                 .font(.system(size: 12))
-                .padding(.horizontal, 10).frame(height: 34)
-                .background(model.selected == id ? Color.accentColor.opacity(0.12) : Color.secondary.opacity(0.08))
+                .padding(.horizontal, 10).frame(height: 29)
+                .background(Color(nsColor:.windowBackgroundColor))
                 .contentShape(Rectangle())
                 .onTapGesture { model.select(id) }
                 Divider()
@@ -145,26 +169,21 @@ private struct BenchPanelView: View {
                             ContentUnavailableView("카메라 연결 오류", systemImage: "video.slash", description: Text("패널 설정에서 카메라를 다시 선택하세요."))
                         }
                     case .graph:
-                        let available = panel.paths.filter { path in BenchSignal.available(clock).contains { $0.path == path } }
+                        let available = panel.paths.filter { path in
+                            if let drive=clock.drive {return drive.units[path] != nil}
+                            return BenchSignal.all.contains{$0.path==path}
+                        }
                         if available.isEmpty {
                             ContentUnavailableView("신호 없음", systemImage: "waveform.path.ecg", description: Text("신호 탐색기에서 신호를 추가하세요."))
                         } else {
                             SignalPlot(clock: clock, paths: available)
-                                .overlay(alignment: .bottomTrailing) {
-                                    if available.allSatisfy({ plotValue($0, clock: clock, at: clock.time) == nil }) {
-                                        Label("현재 위치에 샘플 없음", systemImage: "exclamationmark.circle")
-                                            .font(.caption).padding(6)
-                                            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 5))
-                                            .padding(8).allowsHitTesting(false)
-                                    }
-                                }
+                                .padding(.horizontal,8).padding(.vertical,5)
                         }
                     case .prediction: PredictionPanel(clock:clock)
                     case .can:
                         BenchCANPanel(clock: clock)
                     case .map:
-                        if clock.gpsMissing {ContentUnavailableView("GPS 없음",systemImage:"location.slash")}
-                        else {RouteMap(clock:clock)}
+                        RouteMap(clock:clock).padding(8)
                     }
                     }
                 }
@@ -176,7 +195,7 @@ private struct BenchPanelView: View {
             .background(Color(nsColor: .controlBackgroundColor))
             .overlay {
                 if model.selected == id {
-                    Rectangle().strokeBorder(Color.accentColor.opacity(0.65), lineWidth: 1).allowsHitTesting(false)
+                    Rectangle().fill(Color.accentColor).frame(width:2,height:20).frame(maxWidth:.infinity,maxHeight:.infinity,alignment:.topLeading).padding(.top,4).allowsHitTesting(false)
                 }
             }
             .overlay {
@@ -264,11 +283,13 @@ private struct BenchCamera: View {
                 model.panels[id]?.panY = (dragOrigin?.height ?? 0) + value.translation.height
             }.onEnded { _ in dragOrigin = nil })
             .overlay(alignment: .bottomTrailing) {
+                if panel.panX != 0 || panel.panY != 0 || panel.zoom != 1 {
                 Button {
                     model.panels[id]?.zoom = 1; model.panels[id]?.panX = 0; model.panels[id]?.panY = 0
                 } label: { Image(systemName: "arrow.counterclockwise") }
                 .buttonStyle(.glass).padding(8)
                 .help("화면 위치 초기화")
+                }
             }
         }
     }

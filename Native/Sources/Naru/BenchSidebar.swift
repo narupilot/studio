@@ -1,78 +1,216 @@
 import SwiftUI
 
+/// Built alongside the log window, never by the view during playback.
+final class SignalDirectory: Sendable {
+    struct Group: Identifiable, Sendable {
+        let id:String
+        let entries:[BenchSignal]
+    }
+    let fields:[BenchSignal]
+    let groups:[Group]
+    let byPath:[String:BenchSignal]
+    init(_ fields:[BenchSignal]) {
+        self.fields=fields
+        let grouped=Dictionary(grouping:fields,by:\.group)
+        groups=grouped.keys.sorted().map{Group(id:$0,entries:grouped[$0] ?? [])}
+        byPath=Dictionary(fields.map{($0.path,$0)},uniquingKeysWith:{a,_ in a})
+    }
+    static let example=SignalDirectory(BenchSignal.all)
+    static let empty=SignalDirectory([])
+    func filter(_ query:String)->[BenchSignal] {
+        let terms=query.lowercased().split(whereSeparator:\.isWhitespace)
+        guard !terms.isEmpty else{return fields}
+        return fields.filter { field in
+            let line=(field.path+" "+field.title+" "+field.unit).lowercased()
+            return terms.allSatisfy {line.contains($0)}
+        }
+    }
+}
+
+private struct Query:Equatable {
+    let directory:ObjectIdentifier
+    let text:String
+}
+private struct SignalSearch<Row:View>:View {
+    let directory:SignalDirectory
+    let query:String
+    let row:(BenchSignal)->Row
+    @State private var results:[BenchSignal]=[]
+    @State private var completed:Query?
+    var body:some View {
+        let key=Query(directory:ObjectIdentifier(directory),text:query)
+        LazyVStack(alignment:.leading,spacing:1) {
+            if key==completed {
+                if results.isEmpty {Text("일치하는 신호 없음").foregroundStyle(.secondary).padding(6)}
+                ForEach(results) {signal in row(signal)}
+            } else { ProgressView().controlSize(.small).padding(8) }
+        }
+        .task(id:key) {
+            if !query.isEmpty {do {try await Task.sleep(for:.milliseconds(70))} catch {return}}
+            let match=await Task.detached(priority:.userInitiated){directory.filter(key.text)}.value
+            guard !Task.isCancelled else{return}
+            results=match;completed=key
+        }
+    }
+}
+
+struct SignalChooser: View {
+    let title:String
+    let directory:SignalDirectory
+    @Binding var selection:String
+    var optional=false
+    @State private var open=false
+    var body:some View {
+        LabeledContent(title) {
+            Button {open=true} label:{
+                HStack {
+                    Text(selection.isEmpty ? "선택 안 함" : selection)
+                        .font(.system(.callout,design:.monospaced)).lineLimit(1).truncationMode(.middle)
+                    Image(systemName:"chevron.up.chevron.down").imageScale(.small)
+                }
+            }.help(selection).popover(isPresented:$open) {
+                SignalPicker(directory:directory,optional:optional) {selection=$0;open=false}
+            }
+        }
+    }
+}
+
+struct SignalPicker:View {
+    let directory:SignalDirectory
+    var optional=false
+    let select:(String)->Void
+    @State private var query=""
+    @FocusState private var focus:Bool
+    var body:some View {
+        VStack(spacing:8) {
+            TextField("신호 또는 경로 검색",text:$query).textFieldStyle(.roundedBorder).focused($focus)
+                .onSubmit {if let first=directory.filter(query).first {select(first.path)}}
+            if optional {Button("선택 안 함"){select("")}}
+            Divider()
+            ScrollView {
+                SignalSearch(directory:directory,query:query) {field in
+                    Button {select(field.path)} label:{
+                        HStack(spacing:5) {
+                            Text(field.path).lineLimit(1).truncationMode(.middle)
+                                .font(.system(.caption,design:.monospaced))
+                            Spacer()
+                            Text(field.unit).font(.caption).foregroundStyle(.secondary)
+                        }.contentShape(Rectangle()).padding(.vertical,5)
+                    }.buttonStyle(.plain).help(field.path)
+                }
+            }
+        }.padding(12).frame(width:365,height:380).onAppear {focus=true}
+    }
+}
+
 struct BenchSidebar: View {
     @Bindable var model: BenchModel
     var clock: RouteClock
     var sendToStudio: (String) -> Void
-    @State private var expanded: Set<String> = ["carState", "controlsState"]
-    private var filtered: [BenchSignal] {
-        let q = model.search.trimmingCharacters(in: .whitespacesAndNewlines)
-        return BenchSignal.available(clock).filter { q.isEmpty || "\($0.path) \($0.title) \($0.unit)".localizedCaseInsensitiveContains(q) }
-    }
+    @State private var expanded=Set<String>()
+    private var directory:SignalDirectory {clock.directory}
     var body: some View {
-        let groups=Dictionary(grouping:filtered,by: \.group)
-        VStack(alignment: .leading, spacing: 10) {
-            Label("신호 탐색기", systemImage: "sidebar.left").font(.headline)
-            TextField("신호 검색", text: $model.search).textFieldStyle(.roundedBorder)
+        VStack(alignment:.leading,spacing:8) {
+            HStack {
+                Text("신호").font(.headline)
+                Spacer()
+                if !directory.fields.isEmpty {
+                    Text(directory.fields.count,format:.number).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                }
+            }
+            WorkspaceSearch(prompt:"신호 또는 경로 검색",text:$model.search)
             ScrollView {
-                LazyVStack(alignment: .leading, spacing: 10) {
-                    if model.search.isEmpty {
-                        signalSection("즐겨찾기", paths: model.favorites, icon: "star")
-                        signalSection("최근 사용", paths: model.recent, icon: "clock")
-                    }
-                    ForEach(groups.keys.sorted(), id: \.self) { group in
-                        DisclosureGroup(isExpanded: Binding(
-                            get: { !model.search.isEmpty || expanded.contains(group) },
-                            set: { value in
-                                if value { expanded.insert(group) } else { expanded.remove(group) }
+                if !model.search.isEmpty {
+                    SignalSearch(directory:directory,query:model.search,row:row)
+                } else if directory.fields.isEmpty {
+                    if let error=clock.panelError {Text(error).font(.caption)}
+                    else if clock.drive?.pendingSignals==true || clock.drive?.partial==true {
+                        ProgressView().controlSize(.small).padding()
+                    } else { Text("기록된 신호 없음").foregroundStyle(.secondary).font(.callout) }
+                } else {
+                    LazyVStack(alignment:.leading,spacing:2) {
+                        let paths=model.root.ids.flatMap {model.panels[$0]?.paths ?? []}
+                        section("그래프에 표시 중",paths:paths)
+                        section("즐겨찾기",paths:model.favorites)
+                        section("최근 사용",paths:model.recent.filter{!paths.contains($0)})
+                        heading("메시지")
+                        ForEach(directory.groups) { group in
+                            DisclosureGroup(isExpanded:Binding(get:{expanded.contains(group.id)},set:{value in
+                                if value {expanded.insert(group.id)} else {expanded.remove(group.id)}
+                            })) {
+                                if expanded.contains(group.id) {
+                                    LazyVStack(alignment:.leading,spacing:0) {
+                                        ForEach(group.entries){field in row(field)}
+                                    }
+                                }
+                            } label:{
+                                HStack {
+                                    Text(group.id).lineLimit(1).truncationMode(.middle)
+                                    Spacer(minLength:2)
+                                    Text(group.entries.count,format:.number).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                                }.contentShape(Rectangle())
                             }
-                        )) {
-                            ForEach(groups[group] ?? []) { signal in row(signal) }
-                        } label: {
-                            Label(group, systemImage: "folder").font(.system(size: 12, weight: .semibold))
+                            .font(.system(size:12,weight:.medium)).padding(.vertical,4)
                         }
                     }
-                    if clock.drive?.pendingSignals == true { Text(clock.panelError ?? "그래프를 열면 신호를 불러옵니다.").font(.caption) }
-                    else if groups.isEmpty { Text("검색 결과가 없습니다.").font(.caption).foregroundStyle(.secondary) }
                 }
             }
-        }
-        .padding(12)
+        }.padding(.horizontal,12).padding(.top,10)
+        #if DEBUG
+        .onAppear {LoadMetrics.signpost("sidebar")}
+        #endif
     }
-    @ViewBuilder private func signalSection(_ title: String, paths: [String], icon: String) -> some View {
-        if !paths.isEmpty {
-            DisclosureGroup {
-                ForEach(paths, id: \.self) { path in
-                    if let s = BenchSignal.available(clock).first(where: { $0.path == path }) { row(s) }
+
+    private func heading(_ text:String)->some View {
+        Text(text).font(.caption.weight(.semibold)).foregroundStyle(.secondary).padding(.top,9).padding(.bottom,2)
+    }
+    @ViewBuilder private func section(_ label:String,paths:[String])->some View {
+        let fields=Array(NSOrderedSet(array:paths)).compactMap {($0 as? String).flatMap{directory.byPath[$0]}}
+        if !fields.isEmpty {
+            heading(label)
+            ForEach(fields) {row($0)}
+        }
+    }
+    private func row(_ signal:BenchSignal)->some View {
+        HStack(spacing:5) {
+            VStack(alignment:.leading,spacing:1) {
+                Text(signal.title).font(.system(size:12,weight:.medium)).lineLimit(1).truncationMode(.middle)
+                if !signal.unit.isEmpty || !model.search.isEmpty {
+                    Text(signal.path+(signal.unit.isEmpty ? "" : " · "+signal.unit))
+                        .font(.system(size:10,design:.monospaced)).lineLimit(1).truncationMode(.middle).foregroundStyle(.secondary)
                 }
-            } label: { Label(title, systemImage: icon).font(.system(size: 12, weight: .semibold)) }
-        }
-    }
-    private func row(_ signal: BenchSignal) -> some View {
-        HStack(spacing: 6) {
-            VStack(alignment: .leading, spacing: 3) {
-                Text(signal.title).font(.system(size: 12, weight: .medium))
-                Text(signal.path).font(.system(size: 10, design: .monospaced)).foregroundStyle(.secondary).lineLimit(1)
-                Text("숫자 · \(signal.unit) · 사용 가능").font(.system(size: 10)).foregroundStyle(.secondary)
             }
-            Spacer(minLength: 0)
-            Button { model.addSignal(signal.path) } label: {
-                Image(systemName: "plus.circle")
-            }.help("그래프에 추가")
-            Button { model.favorite(signal.path) } label: {
-                Image(systemName: model.favorites.contains(signal.path) ? "star.fill" : "star")
-            }.help("즐겨찾기")
-        }
-        .padding(.vertical, 5)
-        .buttonStyle(.plain)
+            Spacer(minLength:0)
+            Button {model.favorite(signal.path)} label:{
+                Image(systemName:model.favorites.contains(signal.path) ? "star.fill":"star")
+            }.accessibilityLabel("즐겨찾기 전환").help("즐겨찾기")
+            Button {model.addSignal(signal.path)} label:{Image(systemName:"plus")}
+                .accessibilityLabel("그래프에 추가").help("그래프에 추가")
+        }.buttonStyle(.plain).padding(.vertical,5).help(signal.path)
         .contentShape(Rectangle())
         .onDrag { NSItemProvider(object: ("bench-signal:" + signal.path) as NSString) }
         .onTapGesture(count: 2) { model.addSignal(signal.path) }
         .contextMenu {
             Button("그래프에 추가") { model.addSignal(signal.path) }
             Button("새 그래프에 추가") { model.add(.graph, path: signal.path) }
-            Button("스튜디오에 추가") { sendToStudio(signal.path) }
-            Button("즐겨찾기 변경") { model.favorite(signal.path) }
+            Button("Studio에 추가") { sendToStudio(signal.path) }
+            Button("즐겨찾기 전환") { model.favorite(signal.path) }
+        }
+    }
+}
+
+/// Only the values refresh at the display cadence. Rebuilding the form while
+/// playing interferes with the picker, sliders and text focus.
+private struct FrameReadout:View {
+    let clock:RouteClock
+    let source:String
+    var body:some View {
+        if let drive=clock.drive {
+            if let frame=drive.media.nearestStamp(source,at:clock.time) {
+                LabeledContent(frame.captureNS != nil ? "프레임 ID" : "촬영 시각 미확인", value:String(frame.frameID))
+                LabeledContent("재생 위치 대비",value:String(format:"%+.1f ms",(frame.t-clock.time)*1000))
+                    .monospacedDigit().help("시간축에서 고른 프레임과 재생 위치의 차이입니다. 센서 간 절대 오차는 별도 검증이 필요합니다.")
+            } else {Text("대응 프레임 없음").foregroundStyle(.secondary)}
         }
     }
 }
@@ -103,13 +241,7 @@ struct BenchInspector: View {
                         }
                     }
                     if clock.drive != nil {
-                        if let drive=clock.drive {
-                            if let frame=drive.media.nearestStamp(panel.source,at:clock.time) {
-                                LabeledContent(drive.hasCaptureMapping ? "프레임 ID" : "미확인 · 프레임", value:String(frame.frameID))
-                                LabeledContent("재생 위치 대비",value:String(format:"%+.1f ms",(frame.t-clock.time)*1000))
-                                    .monospacedDigit().help("시간축에서 고른 프레임과 재생 위치의 차이입니다. 센서 간 절대 오차는 별도 검증이 필요합니다.")
-                            } else {Text("대응 프레임 없음").foregroundStyle(.secondary)}
-                        }
+                        FrameReadout(clock:clock,source:panel.source)
                         Toggle("openpilot 상태 HUD", isOn: Binding(get: { panel.statusHUD == true }, set: { value in
                             if let id = model.selected { model.panels[id]?.statusHUD = value }
                         }))

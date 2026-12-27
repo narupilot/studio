@@ -26,10 +26,13 @@ jobs:
           swift --version
           swiftc -target arm64-apple-macosx26.0 -typecheck GlassProbe.swift
           bash sparkle.sh
-          python -m pip install -r ../Workers/RLogWorker/requirements-lock.txt
+          bash stream-sdk.sh
+          grep -E '^(pycapnp|zstandard|Jinja2|MarkupSafe)==' ../Workers/RLogWorker/requirements-lock.txt > .build/oracle.txt
+          python -m pip install -r .build/oracle.txt
       - name: Tests
         run: |
           python -m unittest discover -s Decoder
+          python -m unittest discover -s Tests/Release
           swift test
       - name: Native app and window smoke test
         run: |
@@ -78,11 +81,10 @@ jobs:
         if: steps.gate.outputs.publish == 'true'
         run: |
           bash sparkle.sh
-          python -m pip install -r ../Workers/RLogWorker/requirements-lock.txt
           cd dist
           shasum -a 256 -c SHA256SUMS
           ditto -x -k "naru-studio-$(cat ../VERSION)-arm64.zip" .
-          codesign --verify --strict --deep "naru studio.app"
+          bash ../check-bundle.sh "naru studio.app"
       - name: Apple signing and notarization when configured
         if: steps.gate.outputs.publish == 'true'
         env:
@@ -95,8 +97,8 @@ jobs:
           REQUIRE_APPLE: ${{ vars.REQUIRE_APPLE }}
         run: |
           if [[ -n "$DEVELOPER_ID$SIGN_P12_BASE64$SIGN_P12_PASSWORD$APPLE_ID$APPLE_TEAM_ID$APPLE_APP_SPECIFIC_PASSWORD" || "$REQUIRE_APPLE" == true ]]; then
-            NOTARIZE=1 NARU_SIGN_ZIP="dist/naru-studio-$(cat VERSION)-arm64.zip" bash sign.sh "dist/naru studio.app" --build bash bundle.sh
-            "dist/naru studio.app/Contents/Resources/naru-decoder" --help >/dev/null
+            NOTARIZE=1 NARU_SIGN_ZIP="dist/naru-studio-$(cat VERSION)-arm64.zip" bash sign.sh "dist/naru studio.app"
+            bash check-bundle.sh "dist/naru studio.app"
           else
             echo "Apple signing unavailable. Ed25519 is required."
           fi
@@ -130,8 +132,9 @@ jobs:
           test "$(gh api "repos/$GH_REPO/git/ref/tags/$tag" --jq .object.sha)" = "$GITHUB_SHA"
           gh release download "$tag" --dir verified
           cmp SHA256SUMS verified/SHA256SUMS
+          (cd .. && python3 release.py verify dist/verified)
           cd verified
           shasum -a 256 -c SHA256SUMS
           ditto -x -k "$zip" .
-          codesign --verify --strict --deep "naru studio.app"
+          bash ../../check-bundle.sh "naru studio.app"
           test "$(plutil -extract CFBundleShortVersionString raw -o - 'naru studio.app/Contents/Info.plist')" = "$v"

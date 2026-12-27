@@ -65,8 +65,8 @@ import Testing
         let model = BenchModel()
         model.preset(3)
         let minimum = model.root.minimum(panels: model.panels)
-        #expect(minimum.width == 507)
-        #expect(minimum.height == 190)
+        #expect(minimum.width == 280)
+        #expect(minimum.height == 352)
         if case .split(let id, _, _, _, _) = model.root {
             model.resize(id, 9)
             if case .split(_, _, let fraction, _, _) = model.root {

@@ -19,7 +19,7 @@ import Foundation
         s.open(ids)
         #expect(s.space == .bench)
         #expect(s.clock.drive?.readyTimes == false)
-        #expect(s.clock.drive?.indexes.isEmpty == true)
+        #expect(s.clock.drive?.slices.isEmpty == true)
         #expect(s.clock.duration>=60000)
         let initial=s.preparation
         s.clock.seek(90)
@@ -35,7 +35,7 @@ import Foundation
     }
 
     @Test func switchAndRecover() {
-        let s=Session()
+        let s=Session(catalog:CatalogModel(live:false))
         s.open([2])
         s.clock.seek(3500)
         s.clock.setRange(.output,100...110)

@@ -1,6 +1,7 @@
 import SwiftUI
 import Foundation
 
+#if DEBUG
 private func signalKey(_ path: String) -> String {
     if path.contains("vEgo") { return "speed" }
     if path.contains("steeringAngle") { return "steer" }
@@ -36,17 +37,6 @@ func sample(_ path: String, at time: Double) -> Double? {
     }
 }
 
-private func comparisonSample(_ path: String, at time: Double) -> Double? {
-    guard let value = sample(path, at: time) else { return nil }
-    switch signalKey(path) {
-    case "speed": return value + 2.5 * cos(time / 12)
-    case "steer": return value + 3 * cos(time / 7)
-    case "accel": return value + 0.15 * sin(time / 8)
-    case "target": return value + 2
-    default: return value
-    }
-}
-
 func signalUnit(_ path: String) -> String {
     switch signalKey(path) {
     case "speed", "target": return "km/h"
@@ -58,46 +48,25 @@ func signalUnit(_ path: String) -> String {
     }
 }
 
+#endif
+
 /// All on-screen reads use the imported drive whenever one is present.
 @MainActor func plotValue(_ path: String, clock: RouteClock, at time: Double) -> Double? {
-    if let drive = clock.drive { return drive.value(path, at: time) }
+    if let drive = clock.drive { return clock.cursor.value(path,at:time,source:drive) }
+    #if DEBUG
     return sample(path, at: time)
+    #else
+    return nil
+    #endif
 }
 
 @MainActor func plotUnit(_ path: String, clock: RouteClock) -> String {
     if let drive = clock.drive { return drive.unit(path) }
+    #if DEBUG
     return signalUnit(path)
-}
-
-private struct PlotDatum {
-    let t: Double
-    let value: Double
-}
-
-@MainActor private func plotData(_ path: String, clock: RouteClock, range: ClosedRange<Double>, comparison: Bool = false) -> [PlotDatum] {
-    if let drive = clock.drive {
-        let source: DriveData
-        if comparison {
-            guard let other = drive.comparison else { return [] }
-            source = other
-        } else { source = drive }
-        return source.series(path, in: range, pixels: 700).map { PlotDatum(t: $0.t, value: $0.value) }
-    }
-    let step = max(cadence(path), (range.upperBound - range.lowerBound) / 700)
-    var result: [PlotDatum] = []
-    var t = range.lowerBound
-    while t <= range.upperBound {
-        let v = comparison ? comparisonSample(path, at: t) : sample(path, at: t)
-        if let v { result.append(PlotDatum(t: t, value: v)) }
-        t += step
-    }
-    return result
-}
-
-private func plotGapThreshold(_ points: [PlotDatum], span: Double) -> Double {
-    let deltas = zip(points, points.dropFirst()).map { $1.t - $0.t }.filter { $0 > 0 }.sorted()
-    let median = deltas.isEmpty ? 0 : deltas[deltas.count / 2]
-    return max(0.05, median * 5, span / 700 * 8)
+    #else
+    return ""
+    #endif
 }
 
 private func signalColor(_ index: Int) -> Color {
@@ -106,33 +75,290 @@ private func signalColor(_ index: Int) -> Color {
 }
 
 private func plotTime(_ t: Double) -> String {
-    let seconds = max(0, Int(t.rounded()))
-    return String(format: "%02d:%02d", seconds / 60, seconds % 60)
+    let s = max(0, Int(t.rounded()))
+    return String(format: "%02d:%02d", s / 60, s % 60)
+}
+
+private struct PlotRequest: Equatable {
+    let drive,other,route: ObjectIdentifier?
+    let paths: [String]
+    let range: ClosedRange<Double>
+    let comparison: Bool
+    let pixels:Int
+}
+
+private struct PlotLine: Sendable {
+    let limits: ClosedRange<Double>
+    let primary: Path
+    let comparison: Path
+}
+
+private func plotLimits(_ points: [SamplePoint]) -> ClosedRange<Double> {
+    var lo = Double.infinity, hi = -Double.infinity
+    for point in points where point.value.isFinite {
+        lo = min(lo, point.value); hi = max(hi, point.value)
+    }
+    guard lo.isFinite, hi.isFinite else { return 0...1 }
+    let pad = max((hi - lo) * 0.12, 0.1)
+    return (lo - pad)...(hi + pad)
+}
+
+/// Keep discontinuities when converting samples to a normalized path.
+func normalizedSignalPath(_ points: [SamplePoint], range: ClosedRange<Double>, limits: ClosedRange<Double>, pixels: Int = 700) -> Path {
+    guard range.upperBound > range.lowerBound, limits.upperBound > limits.lowerBound else { return Path() }
+    let deltas = zip(points, points.dropFirst()).map { $1.t - $0.t }.filter { $0 > 0 }.sorted()
+    let median = deltas.isEmpty ? 0 : deltas[deltas.count / 2]
+    let gap = max(0.05, median * 5, (range.upperBound - range.lowerBound) / Double(max(1, pixels)) * 8)
+    var result = Path()
+    var previous: Double?
+    for p in points {
+        guard p.t.isFinite, p.value.isFinite else { previous = nil; continue }
+        let point = CGPoint(x: (p.t - range.lowerBound) / (range.upperBound - range.lowerBound),
+                            y: (limits.upperBound - p.value) / (limits.upperBound - limits.lowerBound))
+        if !p.startsRun, let previous, p.t >= previous, p.t - previous <= gap { result.addLine(to: point) }
+        else { result.move(to: point) }
+        previous = p.t
+    }
+    return result
+}
+
+private func makePlotLines(_ drive: DriveData?, comparing:DriveData?, request: PlotRequest) -> [PlotLine] {
+    guard let drive else { return [] }
+    return request.paths.compactMap { path in
+        guard !Task.isCancelled else { return nil }
+        let primary = drive.series(path, in: request.range, pixels: request.pixels)
+        let other = request.comparison ? (comparing?.series(path, in: request.range, pixels: request.pixels) ?? []) : []
+        let limits = plotLimits(primary + other)
+        return PlotLine(limits: limits,
+            primary: normalizedSignalPath(primary, range: request.range, limits: limits),
+            comparison: normalizedSignalPath(other, range: request.range, limits: limits))
+    }
+}
+
+private struct PlotGeometry {
+    let rect: CGRect
+    init(_ size: CGSize) {
+        let left: CGFloat = size.width < 380 ? 44 : 58
+        let bottom: CGFloat = size.height < 120 ? 20 : 27
+        rect = CGRect(x: left, y: 9, width: max(1, size.width - left - 12), height: max(1, size.height - 9 - bottom))
+    }
+    var transform: CGAffineTransform {
+        CGAffineTransform(a: rect.width, b: 0, c: 0, d: rect.height, tx: rect.minX, ty: rect.minY)
+    }
+    func time(_ x: CGFloat, range: ClosedRange<Double>) -> Double {
+        let f = Double(min(1, max(0, (x - rect.minX) / rect.width)))
+        return range.lowerBound + f * (range.upperBound - range.lowerBound)
+    }
+    func x(_ t: Double, range: ClosedRange<Double>) -> CGFloat {
+        rect.minX + CGFloat((t - range.lowerBound) / max(0.000001, range.upperBound - range.lowerBound)) * rect.width
+    }
+}
+
+private struct PlotDrawing: View {
+    let drive: DriveData?
+    let other:DriveData?
+    let paths: [String]
+    let range: ClosedRange<Double>
+    let comparison: Bool
+    let analysis: ClosedRange<Double>
+    let selected: Int
+    let manual: ClosedRange<Double>?
+    let pixels:Int
+    @State private var rendered: PlotRequest?
+    @State private var lines: [PlotLine] = []
+    private var request: PlotRequest {
+        PlotRequest(drive:drive.map(ObjectIdentifier.init),other:other.map(ObjectIdentifier.init),route:drive.map{ObjectIdentifier($0.plan)},paths: paths, range: range, comparison: comparison,pixels:pixels)
+    }
+    var body: some View {
+        let reusable = rendered?.route == request.route && rendered?.paths == request.paths && rendered?.comparison == request.comparison
+        let current = reusable ? lines : []
+        let sourceRange = reusable ? (rendered?.range ?? range) : range
+        let limits = manual ?? (current.indices.contains(selected) ? current[selected].limits : 0...1)
+        Canvas { context, size in
+            let g = PlotGeometry(size), r = g.rect
+            func label(_ value: String, at point: CGPoint, anchor: UnitPoint) {
+                context.draw(Text(value).font(.system(size: 10, design: .monospaced)).foregroundColor(.secondary), at: point, anchor: anchor)
+            }
+            let divisions = r.height < 100 ? 2 : 4
+            var grid = Path()
+            for i in 0...divisions {
+                let f = Double(i) / Double(divisions), y = r.minY + r.height * f
+                grid.move(to: CGPoint(x: r.minX, y: y)); grid.addLine(to: CGPoint(x: r.maxX, y: y))
+                label(String(format: "%.1f", limits.upperBound - f * (limits.upperBound - limits.lowerBound)),
+                      at: CGPoint(x: r.minX - 6, y: y), anchor: .trailing)
+            }
+            let count = r.width < 300 ? 3 : 4
+            for i in 0...count {
+                let t = range.lowerBound + Double(i) / Double(count) * (range.upperBound - range.lowerBound)
+                let x = g.x(t, range: range)
+                grid.move(to: CGPoint(x: x, y: r.minY)); grid.addLine(to: CGPoint(x: x, y: r.maxY))
+                let tick = range.upperBound - range.lowerBound < 20 ? RouteClock.timestamp(t, precise: true) : plotTime(t)
+                label(tick, at: CGPoint(x: x, y: r.maxY + 7), anchor: i == 0 ? .topLeading : (i == count ? .topTrailing : .top))
+            }
+            context.stroke(grid, with: .color(.secondary.opacity(0.16)), lineWidth: 1)
+            var clipped = context
+            clipped.clip(to: Path(r))
+            let a = max(range.lowerBound, analysis.lowerBound), b = min(range.upperBound, analysis.upperBound)
+            if b > a && (a > range.lowerBound || b < range.upperBound) {
+                clipped.fill(Path(CGRect(x: g.x(a, range: range), y: r.minY, width: g.x(b, range: range) - g.x(a, range: range), height: r.height)),
+                             with: .color(.accentColor.opacity(0.12)))
+            }
+            for (index, line) in current.enumerated() {
+                let isManual = manual != nil && index == selected
+                let transform: CGAffineTransform
+                if isManual {
+                    // Map the stored automatic limits into the selected manual scale.
+                    let span = limits.upperBound - limits.lowerBound
+                    let scale = (line.limits.upperBound - line.limits.lowerBound) / span
+                    let offset = (limits.upperBound - line.limits.upperBound) / span
+                    transform = CGAffineTransform(a: r.width, b: 0, c: 0, d: r.height * scale,
+                                                  tx: r.minX, ty: r.minY + r.height * offset)
+                } else { transform = g.transform }
+                // Reproject the previous viewport while a new range is loading.
+                let xSpan = max(0.000001, range.upperBound - range.lowerBound)
+                let xScale = (sourceRange.upperBound - sourceRange.lowerBound) / xSpan
+                let xOffset = (sourceRange.lowerBound - range.lowerBound) / xSpan
+                let projected = CGAffineTransform(a: transform.a * xScale, b: 0, c: 0, d: transform.d,
+                    tx: transform.tx + r.width * xOffset, ty: transform.ty)
+                clipped.stroke(line.primary.applying(projected), with: .color(signalColor(index)),
+                               style: StrokeStyle(lineWidth: index == selected ? 2 : 1.5, lineCap: .round, lineJoin: .round))
+                if comparison {
+                    clipped.stroke(line.comparison.applying(projected), with: .color(signalColor(index).opacity(0.65)),
+                                   style: StrokeStyle(lineWidth: 1.4, dash: [4, 4]))
+                }
+            }
+        }
+        .task(id: request) {
+            // Coalesce rapid viewport changes during a drag.
+            do { try await Task.sleep(for: .milliseconds(60)) } catch { return }
+            guard !Task.isCancelled else { return }
+            let key = request, source = drive, secondary=other
+            let worker = Task.detached(priority: .userInitiated) { makePlotLines(source,comparing:secondary,request:key) }
+            let result = await withTaskCancellationHandler {
+                await worker.value
+            } onCancel: { worker.cancel() }
+            guard !Task.isCancelled else { return }
+            lines = result; rendered = key
+        }
+    }
+}
+
+private struct PlotInteraction: View {
+    let clock: RouteClock
+    let range: ClosedRange<Double>
+    let interaction: String
+    let updateRange: (ClosedRange<Double>) -> Void
+    @State private var initial: ClosedRange<Double>?
+    @State private var start: Double?
+    var body: some View {
+        GeometryReader { geo in
+            let g = PlotGeometry(geo.size)
+            ZStack(alignment:.topLeading) {
+                Color.clear
+                Playhead(clock:clock,range:range,style:.graph)
+                    .frame(width:g.rect.width,height:g.rect.height)
+                    .offset(x:g.rect.minX,y:g.rect.minY).allowsHitTesting(false)
+                if let hovered=clock.hover,range.contains(hovered) {
+                    Path { path in
+                        let x=g.x(hovered,range:range)
+                        path.move(to:CGPoint(x:x,y:g.rect.minY))
+                        path.addLine(to:CGPoint(x:x,y:g.rect.maxY))
+                    }.stroke(.secondary,style:StrokeStyle(lineWidth:1,dash:[3,3]))
+                }
+            }
+            .contentShape(Rectangle())
+            .onContinuousHover { phase in
+                switch phase {
+                case .active(let p): clock.hover = g.time(p.x, range: range)
+                case .ended: clock.hover = nil
+                }
+            }
+            .gesture(DragGesture(minimumDistance: 0).onChanged { value in
+                if initial == nil {
+                    initial = range
+                    start = g.time(value.startLocation.x, range: range)
+                }
+                guard let initial, let start else { return }
+                switch interaction {
+                case "이동":
+                    let delta = Double(value.startLocation.x - value.location.x) / Double(g.rect.width) * (initial.upperBound - initial.lowerBound)
+                    updateRange((initial.lowerBound + delta)...(initial.upperBound + delta))
+                case "재생 위치": clock.seek(g.time(value.location.x, range: initial))
+                default:
+                    let t = g.time(value.location.x, range: initial)
+                    clock.analysis = min(start, t)...max(start, t)
+                }
+            }.onEnded { _ in initial = nil; start = nil })
+        }
+    }
+}
+
+private struct PlotValueLabel: View {
+    let clock:RouteClock
+    let path:String
+    var body:some View {
+        let value=plotValue(path,clock:clock,at:clock.hover ?? clock.time)
+        Text(value.map { String(format:"%.1f",$0) } ?? "—").monospacedDigit()
+    }
+}
+
+private struct PlotLegend: View {
+    let clock: RouteClock
+    let paths: [String]
+    let selected: Int
+    let compact: Bool
+    let select: (Int) -> Void
+    var body: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 10) {
+                if let t=clock.hover {
+                    Label(RouteClock.timestamp(t,precise:true),systemImage:"scope")
+                        .font(.caption.monospacedDigit()).foregroundStyle(.secondary).help("포인터 시각의 측정값")
+                    if clock.cursor.pending {ProgressView().controlSize(.mini).help("원본 값 읽는 중")}
+                    if let error=clock.cursor.error {Image(systemName:"exclamationmark.triangle").help(error)}
+                }
+
+                ForEach(Array(paths.enumerated()), id: \.offset) { index, path in
+                    Button { select(index) } label: {
+                        HStack(spacing: 4) {
+                            Circle().fill(signalColor(index)).frame(width: 7, height: 7)
+                            Text(path.components(separatedBy: ".").last ?? path).fontWeight(index == selected ? .semibold : .regular)
+                            PlotValueLabel(clock:clock,path:path)
+                            Text(plotUnit(path, clock: clock)).foregroundStyle(.secondary)
+                        }.font(.system(size: compact ? 11 : 12))
+                    }.buttonStyle(.plain).help(path)
+                }
+            }
+        }.frame(height:20)
+    }
 }
 
 struct SignalPlot: View {
+    @Environment(\.displayScale) private var displayScale
     let clock: RouteClock
     let paths: [String]
     @State private var linked = true
+    @State private var localOverview=RouteOverview()
+    private var overview:RouteOverview {linked ? clock.overview:localOverview}
+    private func updateLocal() {
+        guard !linked,let data=clock.drive,!data.partial,data.readyTimes else{localOverview.reset();return}
+        localOverview.request(OverviewSelection(paths:Set(paths)),at:localRange,seed:data)
+    }
     @State private var localRange: ClosedRange<Double> = 0...60
     @State private var automatic = true
     @State private var manualLow = 0.0
     @State private var manualHigh = 100.0
-    @State private var interaction = "분석"
-    @State private var dragStart: Double?
-    @State private var dragRange: ClosedRange<Double>?
+    @State private var interaction = "재생 위치"
     @State private var selected = 0
-    @State private var showAxisSettings = false
     @State private var showAnalysis = false
-
+    @State private var showAxisSettings = false
     private var range: ClosedRange<Double> { linked ? clock.viewport : localRange }
     private var primary: String { paths.indices.contains(selected) ? paths[selected] : (paths.first ?? "") }
     private func updateRange(_ proposed: ClosedRange<Double>) {
         let duration = max(0.1, clock.duration)
         let span = min(duration, max(min(2, duration), proposed.upperBound - proposed.lowerBound))
         let lower = min(max(0, proposed.lowerBound), duration - span)
-        let result = lower...(lower + span)
-        if linked { clock.viewport = result } else { localRange = result }
+        if linked { clock.viewport = lower...(lower + span) } else { localRange = lower...(lower + span) }
     }
     private func zoom(_ factor: Double) {
         let center = (range.lowerBound + range.upperBound) / 2
@@ -143,300 +369,83 @@ struct SignalPlot: View {
         let delta = (range.upperBound - range.lowerBound) * 0.5 * direction
         updateRange((range.lowerBound + delta)...(range.upperBound + delta))
     }
-    private func bounds(_ path: String, useManual: Bool = true) -> ClosedRange<Double> {
-        if useManual && !automatic && path == primary {
-            let low = manualLow.isFinite ? manualLow : 0
-            let high = manualHigh.isFinite ? manualHigh : low + 1
-            return low...max(low + 0.01, high)
-        }
-        var lo = Double.infinity
-        var hi = -Double.infinity
-        let points = plotData(path, clock: clock, range: range)
-        for p in points where p.value.isFinite { lo = min(lo, p.value); hi = max(hi, p.value) }
-        if clock.comparison {
-            for p in plotData(path, clock: clock, range: range, comparison: true) where p.value.isFinite {
-                lo = min(lo, p.value); hi = max(hi, p.value)
-            }
-        }
-        if !lo.isFinite || !hi.isFinite { return 0...1 }
-        let pad = max((hi - lo) * 0.12, 0.1)
-        return (lo - pad)...(hi + pad)
-    }
-    private func timeAt(_ x: CGFloat, width: CGFloat) -> Double {
-        TimeAxis(range: range, width: Double(width)).time(Double(min(max(0, x), width)))
-    }
-    private func render(_ context: inout GraphicsContext, size: CGSize) {
-        let left: CGFloat = size.width < 380 ? 44 : 58
-        let bottom: CGFloat = size.height < 120 ? 20 : 27, top: CGFloat = 9
-        let width = max(1, size.width - left - 12)
-        let height = max(1, size.height - top - bottom)
-        let rect = CGRect(x: left, y: top, width: width, height: height)
-        let axis = TimeAxis(range: range, width: Double(width))
-        let limits = bounds(primary)
-        func x(_ t: Double) -> CGFloat { left + CGFloat(axis.x(t)) }
-        func y(_ v: Double, _ b: ClosedRange<Double>) -> CGFloat {
-            top + height * CGFloat((b.upperBound - v) / (b.upperBound - b.lowerBound))
-        }
-        func label(_ value: String, at point: CGPoint, anchor: UnitPoint) {
-            context.draw(Text(value).font(.system(size: 10, design: .monospaced)).foregroundColor(.secondary), at: point, anchor: anchor)
-        }
-        let divisions = height < 100 ? 2 : 4
-        for i in 0...divisions {
-            let fraction = Double(i) / Double(divisions)
-            let yy = top + height * CGFloat(fraction)
-            var line = Path()
-            line.move(to: CGPoint(x: left, y: yy)); line.addLine(to: CGPoint(x: left + width, y: yy))
-            context.stroke(line, with: .color(.secondary.opacity(0.18)), lineWidth: 1)
-            let value = limits.upperBound - fraction * (limits.upperBound - limits.lowerBound)
-            label(String(format: "%.1f", value), at: CGPoint(x: left - 6, y: yy), anchor: .trailing)
-        }
-        let xDivisions = width < 300 ? 3 : 4
-        for i in 0...xDivisions {
-            let t = range.lowerBound + Double(i) / Double(xDivisions) * (range.upperBound - range.lowerBound)
-            let xx = x(t)
-            var line = Path()
-            line.move(to: CGPoint(x: xx, y: top)); line.addLine(to: CGPoint(x: xx, y: top + height))
-            context.stroke(line, with: .color(.secondary.opacity(0.14)), lineWidth: 1)
-            let tick = range.upperBound - range.lowerBound < 20
-                ? String(format: "%02d:%04.1f", Int(t) / 60, t.truncatingRemainder(dividingBy: 60))
-                : plotTime(t)
-            label(tick, at: CGPoint(x: xx, y: top + height + 7), anchor: i == 0 ? .topLeading : (i == xDivisions ? .topTrailing : .top))
-        }
-        var clipped = context
-        clipped.clip(to: Path(rect))
-        let a = max(range.lowerBound, clock.analysis.lowerBound)
-        let b = min(range.upperBound, clock.analysis.upperBound)
-        if b > a {
-            clipped.fill(Path(CGRect(x: x(a), y: top, width: x(b) - x(a), height: height)), with: .color(.accentColor.opacity(0.13)))
-        }
-        for (index, path) in paths.enumerated() {
-            let limit = bounds(path)
-            func drawSeries(_ points: [PlotDatum], comparison: Bool) {
-                let threshold = plotGapThreshold(points, span: range.upperBound - range.lowerBound)
-                var line = Path()
-                var previous: Double?
-                for p in points where p.value.isFinite {
-                    let point = CGPoint(x: x(p.t), y: y(p.value, limit))
-                    if let previous, p.t - previous <= threshold { line.addLine(to: point) }
-                    else { line.move(to: point) }
-                    previous = p.t
-                }
-                let style = StrokeStyle(lineWidth: comparison ? 1.4 : (index == selected ? 2 : 1.5), lineCap: .round, lineJoin: .round, dash: comparison ? [4, 4] : [])
-                clipped.stroke(line, with: .color(signalColor(index).opacity(comparison ? 0.65 : 1)), style: style)
-            }
-            drawSeries(plotData(path, clock: clock, range: range), comparison: false)
-            if clock.comparison { drawSeries(plotData(path, clock: clock, range: range, comparison: true), comparison: true) }
-        }
-        for (t, color) in [(clock.time, Color.primary), (clock.hover ?? -1, Color.secondary)] where t >= range.lowerBound && t <= range.upperBound {
-            var cursor = Path()
-            cursor.move(to: CGPoint(x: x(t), y: top)); cursor.addLine(to: CGPoint(x: x(t), y: top + height))
-            clipped.stroke(cursor, with: .color(color.opacity(0.85)), style: StrokeStyle(lineWidth: 1, dash: color == .secondary ? [3, 3] : []))
+    private func initializeManual() {
+        guard let drive = overview.primary ?? clock.drive else { return }
+        let path = primary, range = self.range
+        Task {
+            let result = await Task.detached {
+                let points = drive.series(path, in: range, pixels: 700)
+                return plotLimits(points)
+            }.value
+            guard !automatic, primary == path, range == self.range else { return }
+            manualLow = result.lowerBound; manualHigh = result.upperBound
         }
     }
-    private var plotCanvas: some View {
-GeometryReader { geo in
-                let inset: CGFloat = geo.size.width < 380 ? 44 : 58
-                let w = max(1, geo.size.width - inset - 12)
-                Canvas { ctx, size in
-                    var context = ctx
-                    render(&context, size: size)
+    var body: some View {
+        GeometryReader { geo in
+            let compact = geo.size.height < 350 || geo.size.width < 380
+            // Reuse the current paths for small live-resize changes. A Retina
+            // viewport can resolve more extrema than a narrow single-scale one.
+            let width=PlotGeometry(geo.size).rect.width
+            let budget=Int(min(8192,max(128,ceil(width*displayScale/128)*128)))
+            VStack(alignment: .leading, spacing: compact ? 3 : 8) {
+                HStack(spacing: 6) {
+                PlotLegend(clock: clock, paths: paths, selected: selected, compact: compact) { index in
+                    selected = index
+                    if !automatic { initializeManual() }
                 }
-                .contentShape(Rectangle())
-                .onContinuousHover { phase in
-                    switch phase {
-                    case .active(let p): clock.hover = timeAt(p.x - inset, width: w)
-                    case .ended: clock.hover = nil
-                    }
-                }
-                .gesture(DragGesture(minimumDistance: 0).onChanged { value in
-                    let current = timeAt(value.location.x - inset, width: w)
-                    if dragStart == nil {
-                        dragStart = timeAt(value.startLocation.x - inset, width: w)
-                        dragRange = range
-                    }
-                    guard let start = dragStart else { return }
-                    switch interaction {
-                    case "이동":
-                        if let initial = dragRange {
-                            let delta = Double(value.startLocation.x - value.location.x) / Double(w) * (initial.upperBound - initial.lowerBound)
-                            updateRange((initial.lowerBound + delta)...(initial.upperBound + delta))
+                    if overview.busy {ProgressView().controlSize(.mini).help("표시 범위의 주행 신호를 읽고 있습니다")}
+                    if let problem=overview.problem {Image(systemName:"exclamationmark.triangle").foregroundStyle(.orange).help(problem)}
+                    Button {showAnalysis=true} label: {Label("분석",systemImage:"waveform.path.ecg")}
+                        .buttonStyle(.borderless).controlSize(.small).fixedSize()
+                        .help("통계 · 스펙트럼 · 상관 분석")
+                    Menu {
+                        Button("확대") { zoom(0.5) }
+                        Button("축소") { zoom(2) }
+                        Button("이전 구간") { pan(-1) }
+                        Button("다음 구간") { pan(1) }
+                        Button("시간축 초기화") { updateRange(0...max(0.1, clock.duration)) }
+                        Button("통계 · 스펙트럼 · 상관 분석") { showAnalysis = true }
+                        Divider()
+                        Picker("드래그", selection: $interaction) {
+                            Text("분석").tag("분석")
+                            Text("이동").tag("이동")
+                            Text("재생 위치").tag("재생 위치")
                         }
-                    case "재생 위치": clock.seek(current)
-                    default: clock.analysis = min(start, current)...max(start, current)
-                    }
-                }.onEnded { _ in dragStart = nil; dragRange = nil })
-            }
-    }
-
-    private func shortName(_ path: String) -> String {
-        switch signalKey(path) {
-        case "speed": return "속도"
-        case "steer": return "조향"
-        case "accel": return "가속"
-        case "target": return "목표"
-        default: return path.components(separatedBy: ".").last ?? path
-        }
-    }
-
-    private func select(_ index: Int, path: String) {
-        selected = index
-        if !automatic {
-            let b = bounds(path, useManual: false)
-            manualLow = b.lowerBound; manualHigh = b.upperBound
-        }
-    }
-
-    private var compactBody: some View {
-        VStack(alignment: .leading, spacing: 3) {
-            HStack(spacing: 6) {
-                Text("신호 분석").font(.system(size: 11, weight: .semibold))
-                Spacer(minLength: 0)
-                Menu {
-                    Button("확대") { zoom(0.5) }
-                    Button("축소") { zoom(2) }
-                    Button("이전 구간") { pan(-1) }
-                    Button("다음 구간") { pan(1) }
-                    Button("시간축 초기화") { updateRange(0...max(0.1, clock.duration)) }
-                    Button("통계 · 스펙트럼 · 상관 분석") { showAnalysis = true }
-                    Divider()
-                    Picker("드래그", selection: $interaction) {
-                        Text("분석").tag("분석")
-                        Text("이동").tag("이동")
-                        Text("재생 위치").tag("재생 위치")
-                    }
-                    Toggle("시간축 연결", isOn: $linked)
-                    Toggle("자동 Y축", isOn: $automatic)
-                } label: { Image(systemName: "slider.horizontal.3") }
-                .menuStyle(.borderlessButton).fixedSize().help("그래프 설정")
-                if !automatic {
-                    Button { showAxisSettings.toggle() } label: { Image(systemName: "arrow.up.and.down") }
-                        .buttonStyle(.plain)
-                        .popover(isPresented: $showAxisSettings) {
-                            VStack(alignment: .leading, spacing: 8) {
-                                Text("Y축 범위 · \(plotUnit(primary, clock: clock))").font(.headline)
-                                TextField("최소", value: $manualLow, format: .number)
-                                TextField("최대", value: $manualHigh, format: .number)
-                            }.padding(12).frame(width: 190)
-                        }
-                }
-                Text(plotTime(clock.hover ?? clock.time))
-                    .font(.system(size: 10, design: .monospaced)).foregroundStyle(.secondary)
-            }
-            plotCanvas.frame(minHeight: 35, maxHeight: .infinity)
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 9) {
-                    ForEach(Array(paths.enumerated()), id: \.offset) { index, path in
-                        Button { select(index, path: path) } label: {
-                            HStack(spacing: 3) {
-                                Circle().fill(signalColor(index)).frame(width: 6, height: 6)
-                                Text(shortName(path)).fontWeight(index == selected ? .semibold : .regular)
-                                Text(plotValue(path, clock: clock, at: clock.hover ?? clock.time).map { String(format: "%.1f", $0) } ?? "—")
-                                    .monospacedDigit()
-                                Text(plotUnit(path, clock: clock)).foregroundStyle(.secondary)
-                            }.font(.system(size: 10))
-                        }.buttonStyle(.plain).help(path)
-                    }
-                    if clock.drive == nil && paths.contains(where: { signalKey($0) == "speed" }) && clock.analysis.upperBound >= 226.8 && clock.analysis.lowerBound <= 244.8 {
-                        Image(systemName: "exclamationmark.triangle").foregroundStyle(.orange)
-                            .help("분석 구간에 속도 데이터 공백이 포함됩니다.")
+                        Toggle("시간축 연결", isOn: $linked)
+                        Toggle("자동 Y축", isOn: $automatic)
+                    } label: { Image(systemName: "slider.horizontal.3") }
+                    .menuStyle(.borderlessButton).fixedSize().help("그래프 설정")
+                    if !automatic {
+                        Button { showAxisSettings.toggle() } label: { Image(systemName: "arrow.up.and.down") }
+                            .buttonStyle(.plain)
+                            .popover(isPresented: $showAxisSettings) {
+                                VStack(alignment: .leading, spacing: 8) {
+                                    Text("Y축 범위 · \(plotUnit(primary, clock: clock))").font(.headline)
+                                    TextField("최소", value: $manualLow, format: .number)
+                                    TextField("최대", value: $manualHigh, format: .number)
+                                }.padding(12).frame(width: 190)
+                            }
                     }
                 }
-            }.frame(height: 17)
+                ZStack {
+                    PlotDrawing(drive: overview.primary ?? clock.drive,other:overview.secondary ?? clock.drive?.comparison,paths: paths, range: range, comparison: clock.comparison,
+                                analysis: clock.analysis, selected: selected,
+                                manual: automatic ? nil : manualLow...max(manualLow + 0.01, manualHigh),pixels:budget)
+                    PlotInteraction(clock: clock, range: range, interaction: interaction, updateRange: updateRange)
+                }.frame(minHeight: compact ? 35 : 165, maxHeight: .infinity)
+            }
         }
         .onChange(of: linked) { old, new in
             if old && !new { localRange = clock.viewport }
             if !old && new { clock.viewport = localRange }
+            updateLocal()
         }
-        .onChange(of: automatic) { _, enabled in
-            if !enabled {
-                let b = bounds(primary, useManual: false)
-                manualLow = b.lowerBound; manualHigh = b.upperBound
-            }
-        }
-    }
-
-    var body: some View {
-        let _ = clock.drive?.revision
-        GeometryReader { geo in
-            if geo.size.height < 350 || geo.size.width < 380 {
-                compactBody
-            } else {
-                regularBody
-            }
-        }
+        .onChange(of: localRange) { _,_ in updateLocal() }
+        .onChange(of: paths) { _,_ in updateLocal() }
+        .onChange(of: clock.drive.map(ObjectIdentifier.init)) { _,_ in if !linked {updateLocal()} }
+        .onDisappear {localOverview.reset()}
+        .onChange(of: automatic) { _, enabled in if !enabled { initializeManual() } }
         .sheet(isPresented: $showAnalysis) { AnalysisPanel(clock: clock, initialPath: primary) }
-    }
-
-    private var regularBody: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack {
-                Text("신호 분석").font(.headline)
-                Spacer()
-                Toggle("시간축 연결", isOn: $linked).toggleStyle(.switch).controlSize(.small)
-                    .onChange(of: linked) { old, new in
-                        if old && !new { localRange = clock.viewport }
-                        if !old && new { clock.viewport = localRange }
-                    }
-            }
-            HStack(spacing: 8) {
-                Button { pan(-1) } label: { Image(systemName: "chevron.left") }.help("이전 구간")
-                Button { pan(1) } label: { Image(systemName: "chevron.right") }.help("다음 구간")
-                Button { zoom(0.5) } label: { Image(systemName: "plus.magnifyingglass") }.help("시간축 확대")
-                Button { zoom(2) } label: { Image(systemName: "minus.magnifyingglass") }.help("시간축 축소")
-                Button("초기화") { updateRange(0...max(0.1, clock.duration)) }
-                Button("분석 도구") { showAnalysis = true }
-                Spacer()
-                Picker("드래그", selection: $interaction) {
-                    Text("분석").tag("분석")
-                    Text("이동").tag("이동")
-                    Text("재생 위치").tag("재생 위치")
-                }.pickerStyle(.menu).fixedSize()
-            }.controlSize(.small)
-            plotCanvas.frame(minHeight: 165, idealHeight: 220)
-            HStack {
-                Text("Y축 · \(plotUnit(primary, clock: clock))").font(.caption).foregroundStyle(.secondary)
-                Toggle("자동 범위", isOn: $automatic).toggleStyle(.checkbox).font(.caption)
-                    .onChange(of: automatic) { _, enabled in
-                        if !enabled {
-                            let b = bounds(primary, useManual: false)
-                            manualLow = b.lowerBound; manualHigh = b.upperBound
-                        }
-                    }
-                if !automatic {
-                    TextField("최소", value: $manualLow, format: .number).frame(width: 52)
-                    TextField("최대", value: $manualHigh, format: .number).frame(width: 52)
-                }
-                Spacer()
-                if let hover = clock.hover { Text(plotTime(hover)).font(.caption.monospacedDigit()) }
-            }
-            ForEach(Array(paths.enumerated()), id: \.offset) { index, path in
-                Button {
-                    selected = index
-                    if !automatic {
-                        let b = bounds(path, useManual: false)
-                        manualLow = b.lowerBound; manualHigh = b.upperBound
-                    }
-                } label: {
-                    HStack {
-                        Circle().fill(signalColor(index)).frame(width: 8, height: 8)
-                        Text(path).font(.caption.monospaced())
-                        if selected == index { Image(systemName: "checkmark.circle.fill").font(.caption) }
-                        Spacer()
-                        Text(plotValue(path, clock: clock, at: clock.hover ?? clock.time).map { String(format: "%.1f %@", $0, plotUnit(path, clock: clock)) } ?? "데이터 없음")
-                            .font(.caption.monospacedDigit())
-                    }.contentShape(Rectangle())
-                }.buttonStyle(.plain)
-            }
-            if clock.drive == nil && paths.contains(where: { signalKey($0) == "speed" }) && clock.analysis.upperBound >= 226.8 && clock.analysis.lowerBound <= 244.8 {
-                Label("분석 구간에 속도 데이터 공백이 포함됩니다.", systemImage: "exclamationmark.triangle")
-                    .font(.caption).foregroundStyle(.orange)
-            }
-            Text("각 신호는 개별 Y축 범위를 사용합니다. 신호를 선택하면 해당 축이 표시됩니다.")
-                .font(.caption).foregroundStyle(.secondary)
-            if clock.comparison {
-                Text("점선은 비교 주행 신호입니다.")
-                    .font(.caption).foregroundStyle(.secondary)
-            }
-        }
     }
 }

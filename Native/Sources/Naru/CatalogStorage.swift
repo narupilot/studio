@@ -1,5 +1,4 @@
 import Foundation
-import AVFoundation
 import CryptoKit
 
 struct SourceFile: Codable, Sendable, Equatable {
@@ -9,12 +8,13 @@ struct SourceFile: Codable, Sendable, Equatable {
 }
 
 enum CatalogIOError: LocalizedError {
-    case unsupported, unsafeArchive, unreadable, storage(String), duplicate, conflict
+    case unsupported, unsafeArchive, unreadable, unverifiedRelink, storage(String), duplicate, conflict
     var errorDescription: String? {
         switch self {
         case .unsupported: return "지원하는 주행 파일을 찾지 못했습니다."
         case .unsafeArchive: return "안전하지 않거나 지원하지 않는 ZIP입니다."
         case .unreadable: return "원본 파일을 읽을 수 없습니다."
+        case .unverifiedRelink: return "다시 연결하려면 기존 원본에서 먼저 무결성 기준 해시를 저장해야 합니다."
         case .storage(let message): return "라이브러리 저장 실패 · " + message
         case .duplicate: return "이미 가져온 원본입니다."
         case .conflict: return "같은 주행과 구간에 내용이 다른 원본이 있습니다. 기존 원본은 유지했습니다."
@@ -26,16 +26,18 @@ struct CatalogProbe: Sendable {
     let source: SourceFile
     let route: String
     let original: String
-    let digest: String
+    let digest: String?
     let bytes: Int64
     let duration: Double
     let date: Date
+    let dateFromName: Bool
     let video: Bool
     let audio: Bool
     let width: Int?
     let height: Int?
     let fps: Double?
     let bookmark: Data?
+    let scope: URL?
 }
 
 enum CatalogDisk {
@@ -124,6 +126,13 @@ enum CatalogDisk {
         guard !candidates.isEmpty else { throw CatalogIOError.unsupported }
         if copy && !extracted { try fm.createDirectory(at: staging, withIntermediateDirectories: true) }
         var result: [CatalogProbe] = []
+        let routeDate = DateFormatter()
+        routeDate.locale = Locale(identifier: "en_US_POSIX")
+        routeDate.timeZone = TimeZone(secondsFromGMT: 0)
+        routeDate.dateFormat = "yyyy-MM-dd--HH-mm-ss"
+        // One security-scoped bookmark grants access to the selected folder.
+        let scope = (!copy && !extracted) ? url : nil
+        let bookmark = scope.flatMap { try? $0.bookmarkData(options: [.withSecurityScope], includingResourceValuesForKeys: nil, relativeTo: nil) }
         for (ordinal, source) in candidates.sorted(by: { $0.path < $1.path }).enumerated() {
             try Task.checkCancellation()
             let (route, segment, name) = identity(source, root: rootIsDirectory ? root : root.deletingLastPathComponent())
@@ -133,33 +142,16 @@ enum CatalogDisk {
                 try fm.copyItem(at: source, to: destination)
             } else { destination = source }
             let values = try destination.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
-            let hash = try digest(destination)
+            // Referenced files remain untouched until the user requests verification.
+            // Copies retain a digest of the stored bytes for subsequent verification.
+            let hash = (copy || extracted) ? try digest(destination) : nil
             let isVideo = videos.contains(source.pathExtension.lowercased())
-            var seconds = 0.0, video = false, audio = false
-            var width: Int?, height: Int?, fps: Double?
-            if isVideo {
-                let asset = AVURLAsset(url: destination)
-                if let d = try? await asset.load(.duration), d.seconds.isFinite { seconds = max(0, d.seconds) }
-                let tracks = (try? await asset.loadTracks(withMediaType: .video)) ?? []
-                video = !tracks.isEmpty
-                if let track = tracks.first {
-                    if let size = try? await track.load(.naturalSize), size.width.isFinite, size.height.isFinite,
-                       size.width > 0, size.height > 0, size.width < 100000, size.height < 100000 {
-                        width = Int(size.width); height = Int(size.height)
-                    }
-                    if let rate = try? await track.load(.nominalFrameRate), rate.isFinite, rate > 0 { fps = Double(rate) }
-                }
-                audio = !((try? await asset.loadTracks(withMediaType: .audio)) ?? []).isEmpty
-            }
-            let bookmark = (!copy && !extracted) ? try? source.bookmarkData(options: [.withSecurityScope], includingResourceValuesForKeys: nil, relativeTo: nil) : nil
-            let routeDate = DateFormatter()
-            routeDate.locale = Locale(identifier: "en_US_POSIX")
-            routeDate.timeZone = TimeZone(secondsFromGMT: 0)
-            routeDate.dateFormat = "yyyy-MM-dd--HH-mm-ss"
+            let namedDate = routeDate.date(from: route)
             result.append(CatalogProbe(source: SourceFile(url: destination, segment: segment, name: name),
                 route: route, original: source.path, digest: hash, bytes: Int64(values.fileSize ?? 0),
-                duration: seconds, date: routeDate.date(from: route) ?? values.contentModificationDate ?? Date(timeIntervalSince1970: 0),
-                video: video, audio: audio, width: width, height: height, fps: fps, bookmark: bookmark))
+                duration: 0, date: namedDate ?? values.contentModificationDate ?? Date(timeIntervalSince1970: 0),
+                dateFromName: namedDate != nil,
+                video: isVideo, audio: false, width: nil, height: nil, fps: nil, bookmark: bookmark, scope: scope))
         }
         keep = true
         return result

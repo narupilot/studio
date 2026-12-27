@@ -1,31 +1,44 @@
 # naru studio
 
-Apple Silicon, macOS 26 이상. [제품 명세](../product/README.md) · [M1 보존 기록](M1.md) · [검증과 제약](ProductChecks.md)
+Apple Silicon, macOS 26 이상. [제품 명세](../product/README.md) · [M1 보존 기록](M1.md) · [스트리밍 검증](Streaming.md) · [이전 검증](ProductChecks.md)
 
 ## 로컬 주행 열기
 
 1. ⌘I로 주행 폴더, 외장 디스크의 폴더 또는 ZIP을 선택한다. 기본은 참조 방식이다. 설정에서 복사를 선택할 수 있다. ZIP은 관리 폴더에 추출한다. ZIP64와 압축 해제 후 20 GiB 초과 자료는 먼저 별도 폴더에 풀어 가져온다.
-2. Library에서 주행을 선택하고 ⌘O로 연다. 최초 열기에서 로그 색인에 시간이 걸린다. 작업 센터에서 실패 원인을 확인한다. 원본 디스크를 분리하면 다시 연결하거나 위치를 재지정한다. 카탈로그 참조 제거는 원본을 지우지 않는다.
-3. Workbench에서 신호를 검색해 그래프에 추가한다. 시간축에서 분석 범위를 지정하고 신호 분석 도구로 통계와 Welch PSD를 확인하거나 CSV를 저장한다. 두 주행 선택 시 기준은 각 주행의 상대 시간이다. CAN 신호 변환에는 해당 차량에 맞는 DBC가 필요하다.
-4. Studio에서 카메라와 수치를 배치한다. ⌘S로 구성을 저장하고 ⇧⌘S로 새 JSON에 저장한다. 파일 메뉴의 Studio 템플릿 열기로 다른 주행에 적용한다. 원본 영상은 문서에 포함되지 않는다. 출력 범위를 별도로 지정하고 MP4를 새 경로에 저장한다. 운전자 영상 등 민감한 레이어를 확인한 뒤 공유한다.
+2. Library에서 주행을 더블클릭하거나 선택 후 ⌘O로 연다. Workbench로 전환하면 현재 영상과 신호가 먼저 나타난다. 필요한 구간은 원본에서 읽는다. 영상만 있는 주행은 촬영 시각 미확인 표시가 나오며 Library 길이 앞에 ≈ 기호가 붙는다. 기기가 없거나 카메라 하나가 빠져 있어도 보유한 자료를 열 수 있다.
+3. 참조 가져오기는 파일 목록과 위치를 보존한다. 선택 작업에서 무결성 검사를 실행하면 원본의 첫 SHA-256을 기록하고 다음 검사부터 이 값과 비교한다. 검증 대기는 손상을 뜻하지 않는다. 날짜 열의 문서 아이콘은 파일 수정 일시를 뜻한다. 주행을 연 뒤 기기 기록 일시가 확인되면 정렬과 검색에도 반영한다. 다른 위치로 옮길 원본은 먼저 무결성 검사를 수행해 기준 해시를 저장한다. 경로가 바뀌면 다시 연결 명령으로 원본을 대조한다. 해시가 없을 때는 다른 폴더를 같은 기록으로 취급하지 않는다. 참조를 제거해도 원본은 남는다.
+4. Workbench에서 ⌘F로 신호를 찾아 더블클릭하거나 그래프에 끌어 놓는다. Space로 재생하고 화살표 키로 프레임을 이동한다. 재생 막대 왼쪽 꺾쇠를 누르면 트랙과 분석·출력·반복 구간을 펼칠 수 있다. 시간축에서 분석 범위를 지정하고 신호 분석 도구로 통계와 Welch PSD를 확인하거나 CSV를 저장한다. 두 주행 선택 시 기준은 각 주행의 상대 시간이다. CAN 신호 변환에는 해당 차량에 맞는 DBC가 필요하다.
+5. Studio에서 카메라와 수치를 배치한다. ⌘S로 구성을 저장하고 ⇧⌘S로 새 JSON에 저장한다. 파일 메뉴의 Studio 템플릿 열기로 다른 주행에 적용한다. 원본 영상은 문서에 포함되지 않는다. 출력 범위를 별도로 지정하고 MP4를 새 경로에 저장한다. 운전자 영상 등 민감한 레이어를 확인한 뒤 공유한다.
 
 기기 수집에는 인증된 adb 또는 Mac에서 신뢰할 수 있는 SSH 호스트와 키가 필요하다. 자동으로 인증을 우회하거나 기기에 프로그램을 설치하지 않는다. 공식 버전은 시작 시와 매일 서명된 업데이트를 확인한다. 설정에서 자동 확인과 다운로드를 끌 수 있다. 앱 메뉴의 업데이트 확인으로 직접 설치하거나 다음 종료 시 설치할 수 있다. 편집을 저장하고 재생과 작업을 마친 뒤 설치를 재개한다.
 
 ## 빌드
 
-저장소 루트는 레거시 연구 코드다. 아래 명령은 Native에서 실행한다. 빌드 도구는 Xcode 26 이상과 arm64 Python 3.12다. 배포 앱에는 디코더를 포함한다.
+macOS 26 이상인 Apple Silicon Mac에 Xcode 26 이상, CMake와 Python 3을 준비한다. 저장소의 Native 디렉터리에서 실행한다. 최초 빌드는 버전과 SHA-256이 고정된 Sparkle, Cap’n Proto, Zstandard를 내려받는다. 스키마는 저장소의 Workers/RLogWorker/resources/schema에서 생성한다. 배포 앱은 Python과 별도 디코더 설치 없이 동작한다.
+
+```sh
+bash sparkle.sh
+bash stream-sdk.sh
+swift test
+bash bundle.sh
+open "dist/naru studio.app"
+```
+
+Python 기반 대조 검사와 네이티브 창 테스트에는 Python 3.12를 사용한다. 다음 명령은 실제 주행 원본을 쓰지 않는다.
 
 ```sh
 python3.12 -m venv .build/env
 source .build/env/bin/activate
-python -m pip install -r ../Workers/RLogWorker/requirements-lock.txt
+grep -E '^(pycapnp|zstandard|Jinja2|MarkupSafe)==' ../Workers/RLogWorker/requirements-lock.txt > .build/oracle.txt
+python -m pip install -r .build/oracle.txt
 python -m unittest discover -s Decoder
-bash sparkle.sh
-swift test
-bash bundle.sh
+python -m unittest discover -s Tests/Release
 python Decoder/ui_smoke.py
-open "dist/naru studio.app"
 ```
+
+저장소의 작은 압축 로그와 회색조 HEVC는 직접 생성한 테스트 전용 입력이다. HEVC의 각 프레임은 순번으로 밝기를 정한다. 단위 검사가 키 프레임을 넘나들며 디코딩한 픽셀을 대조하고, 창 검사는 같은 원본과 촬영 시각을 담은 로그를 함께 열어 영상이 진행되는지 확인한다. 필요할 때만 `python Decoder/make_stream_fixtures.py`와 `bash Decoder/make_video_fixture.sh`로 다시 만든다. 영상 재생성에는 libx265를 포함한 FFmpeg가 필요하다. 앱 실행, 빌드, CI에는 필요하지 않다.
+
+실데이터 시험, 성능 측정 방법 및 제약은 [스트리밍 검증 기록](Streaming.md)에 정리했다.
 
 ## 공식 릴리스
 
@@ -33,7 +46,9 @@ VERSION이 유일한 원본이다. 0.x.y는 개발 중인 공식 버전이다. G
 
 Sparkle 2.11.0을 사용한다. 이전 ZIP 다운로드 코드는 제거했다. official 환경의 SPARKLE_PRIVATE_KEY는 키체인 계정 studio.narupilot.app의 전용 Ed25519 키와 대응한다. 공개키는 sparkle.pub에 있다. 패키지와 피드 서명이 모두 필수이며 검증 실패 만료를 비활성화했다. 동일 앱 식별자와 공식 arm64 다운로드 경로, 상위 버전만 허용한다. 자동 교체와 재시작은 Sparkle이 담당한다.
 
-Apple 서명용 official 환경 Secret은 DEVELOPER_ID, SIGN_P12_BASE64, SIGN_P12_PASSWORD, APPLE_ID, APPLE_TEAM_ID, APPLE_APP_SPECIFIC_PASSWORD다. Developer ID Application 인증서와 개인 키가 들어 있는 암호화된 p12를 사용한다. 첫 공증 배포 전에 환경 변수 REQUIRE_APPLE=true를 지정해 인증서 누락 시 배포를 차단한다. 임시 키체인에서 PyInstaller와 앱 내부 코드를 서명하고 공증, 스테이플 후 Ed25519로 배포한다. Apple 인증 전 빌드는 임시 코드 서명을 사용한다.
+공식 빌드와 게시 후 재다운로드 검사에서 앱캐스트 XML과 배포 ZIP을 각각 `sparkle.pub`로 검증한다. ZIP과 appcast.xml이 같은 폴더에 있으면 `python3 release.py verify /path/to/assets`로 다시 확인할 수 있다. 이전 버전을 검증할 때만 마지막 인수로 0.2.2처럼 정확한 버전을 지정한다.
+
+Apple 서명용 official 환경 Secret은 DEVELOPER_ID, SIGN_P12_BASE64, SIGN_P12_PASSWORD, APPLE_ID, APPLE_TEAM_ID, APPLE_APP_SPECIFIC_PASSWORD다. Developer ID Application 인증서와 개인 키가 들어 있는 암호화된 p12를 사용한다. 첫 공증 배포 전에 환경 변수 REQUIRE_APPLE=true를 지정해 인증서 누락 시 배포를 차단한다. 인증 정보가 전달되기 전에 빌드와 검사를 마친 동일한 배포본을 사용한다. 임시 키체인에서 Sparkle과 앱 코드를 서명하고 공증, 스테이플 후 Ed25519로 배포한다. Apple 인증 전 빌드는 임시 코드 서명을 사용한다.
 
 ## 브랜드 자산
 

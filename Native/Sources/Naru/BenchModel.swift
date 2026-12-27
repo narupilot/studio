@@ -114,11 +114,10 @@ struct BenchSnapshot: Codable {
     func markClean() { baseline=BenchSnapshot(root:root,panels:panels) }
     var dirty:Bool { baseline?.root != root || baseline?.panels != panels }
     func preset(_ index: Int) {
-        defer {markClean()}
         if index == 5, let data = defaults.data(forKey: "bench.saved"),
            let snap = try? JSONDecoder().decode(BenchSnapshot.self, from: data),
            !snap.root.ids.isEmpty, snap.root.ids.allSatisfy({ snap.panels[$0] != nil }) {
-            root = snap.root; panels = snap.panels; selected = root.ids.first; maximized = nil; presetIndex = 5; return
+            root = snap.root; panels = snap.panels; selected = root.ids.first; maximized = nil; presetIndex = 5; markClean(); return
         }
         if index == 5 { notice = "저장된 작업 공간이 없습니다."; return }
         panels = [:]; maximized = nil; presetIndex = index
@@ -131,19 +130,12 @@ struct BenchSnapshot: Codable {
         switch index {
         case 1: root = split(false, make(.camera), make(.camera)); if let id = root.ids.last { panels[id]?.source = "Wide" }
         case 2: root = split(true, make(.graph, ["carState.vEgo"]), make(.graph, ["carState.steeringAngleDeg"]))
-        case 3: root = split(false, make(.camera), make(.graph, ["carState.vEgo"]), 0.57)
+        case 3: root = split(true, make(.camera), make(.graph, ["carState.vEgo"]), 0.68)
         case 4: root = split(false, make(.camera), split(true, make(.map), make(.graph, ["carState.vEgo", "controlsState.targetSpeed"])), 0.56)
         default: root = make(.camera)
         }
         selected = root.ids.first
-    }
-    func useDrive(_ drive: DriveData) {
-        let paths = drive.paths
-        guard let first = paths.first else { return }
-        for id in Array(panels.keys) where panels[id]?.kind == .graph {
-            let existing = panels[id]?.paths.filter { paths.contains($0) } ?? []
-            panels[id]?.paths = existing.isEmpty ? [first] : existing
-        }
+        markClean()
     }
     func save() {
         if let data = try? JSONEncoder().encode(BenchSnapshot(root: root, panels: panels)) {
@@ -182,7 +174,7 @@ struct BenchSnapshot: Codable {
         if let path { record(path) }
     }
     func addSignal(_ path: String, to id: UUID? = nil) {
-        if let id = id ?? selected, panels[id]?.kind == .graph {
+        if let id = id ?? (selected.flatMap{panels[$0]?.kind == .graph ? $0 : nil} ?? root.ids.first{panels[$0]?.kind == .graph}), panels[id]?.kind == .graph {
             if !(panels[id]?.paths.contains(path) ?? false) { panels[id]?.paths.append(path) }
             selected = id; record(path)
         } else { add(.graph, path: path, onto: id) }
@@ -204,7 +196,7 @@ enum BenchEdge: String, CaseIterable {
     var before: Bool { self == .left || self == .top }
 }
 
-struct BenchSignal: Identifiable {
+struct BenchSignal: Identifiable, Sendable {
     let path: String
     let title: String
     let unit: String
@@ -214,12 +206,12 @@ struct BenchSignal: Identifiable {
         guard let drive = clock.drive else { return all }
         return drive.browserSignals
     }
-    static func descriptors(_ drive:DriveData) -> [Self] {
-        drive.paths.map { path in
+    static func descriptors(_ paths:[String],units:[String:String]) -> [Self] {
+        paths.map { path in
             let parts = path.components(separatedBy: ".")
             let known = all.first { $0.path == path }
-            return Self(path: path, title: known?.title ?? parts.last ?? path,
-                        unit: drive.unit(path), group: parts.count > 1 ? parts[0] : "기타")
+            return Self(path: path, title: known?.title ?? (parts.count>1 ? parts.dropFirst().joined(separator:".") : path),
+                        unit: DriveData.unit(path,fields:units), group: parts.count > 1 ? parts[0] : "기타")
         }
     }
     static let all = [

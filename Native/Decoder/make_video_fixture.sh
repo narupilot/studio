@@ -1,0 +1,10 @@
+#!/bin/bash
+# Regenerate the small synthetic test raster. No recording is used. The
+# application and CI read the checked-in output and do not depend on ffmpeg.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+ffmpeg -v error -filter_threads 1 -threads 1 -f lavfi \
+  -i 'nullsrc=s=160x96:r=20,geq=lum=32+mod(N*11\,180):cb=128:cr=128' \
+  -frames:v 401 -an -c:v libx265 -pix_fmt yuv420p -preset ultrafast \
+  -x265-params 'log-level=error:info=0:pools=none:frame-threads=1:bframes=0:keyint=20:min-keyint=20:scenecut=0:repeat-headers=1' \
+  -f hevc -y Tests/NaruTests/Fixtures/levels.hevc

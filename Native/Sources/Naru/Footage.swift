@@ -1,3 +1,4 @@
+#if DEBUG
 import SwiftUI
 
 /// A reproducible vector scene. All movement is evaluated at the session's frame.
@@ -72,3 +73,4 @@ struct SyntheticCamera: View {
         }
     }
 }
+#endif

@@ -31,8 +31,6 @@ struct AnalysisPanel: View {
     @State private var notice: String?
     @State private var failure: String?
     @State private var frozenRange: ClosedRange<Double>?
-    @State private var prepared: DriveData?
-    @State private var preparedPlan: ObjectIdentifier?
 
     private var paths: [String] { clock.drive?.paths ?? BenchSignal.all.map(\.path) }
     private var request: AnalysisRequest {
@@ -50,6 +48,7 @@ struct AnalysisPanel: View {
             if let source {
                 return AnalysisEngine.cleaned(source.points(path, in: range).map { AnalysisPoint(t: $0.t, value: $0.value) })
             }
+            #if DEBUG
             var points: [AnalysisPoint] = []
             let step = 0.05
             let n = min(200_000, max(0, Int((range.upperBound - range.lowerBound) / step)))
@@ -58,8 +57,12 @@ struct AnalysisPanel: View {
                 if let value = sample(path, at: t) { points.append(AnalysisPoint(t: t, value: value)) }
             }
             return points
+            #else
+            return []
+            #endif
         }
-        let raw: [AnalysisPoint]
+        var raw = read(request.path, source: request.comparison ? comparisonDrive : drive)
+        #if DEBUG
         if drive == nil && request.comparison {
             // Fixture comparison uses the same synthetic offset as the plot.
             raw = read(request.path, source: nil).map { p in
@@ -72,9 +75,8 @@ struct AnalysisPanel: View {
             }
         } else if request.comparison && comparisonDrive == nil {
             raw = []
-        } else {
-            raw = read(request.path, source: request.comparison ? comparisonDrive : drive)
         }
+        #endif
         let points = AnalysisEngine.transform(raw, request.transform)
         let second = AnalysisEngine.transform(read(request.other, source: drive), request.transform)
         return AnalysisResult(points: points, stats: AnalysisEngine.statistics(points),
@@ -116,18 +118,13 @@ struct AnalysisPanel: View {
             }
             Text("분석 구간 · \(current.start, specifier: "%.2f")–\(current.end, specifier: "%.2f") s")
                 .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
-            Picker("신호", selection: $path) {
-                ForEach(paths, id: \.self) { Text($0).tag($0) }
-            }
+            SignalChooser(title:"신호",directory:clock.directory,selection:$path)
             Picker("변환", selection: $transform) {
                 ForEach(AnalysisTransform.allCases) { Text($0.rawValue).tag($0) }
             }.pickerStyle(.segmented)
             Toggle("비교 주행 분석", isOn: $comparison)
                 .disabled(clock.drive != nil && clock.drive?.comparison == nil)
-            Picker("상관 분석 신호", selection: $other) {
-                Text("선택 안 함").tag("")
-                ForEach(paths, id: \.self) { Text($0).tag($0) }
-            }
+            SignalChooser(title:"상관 분석 신호",directory:clock.directory,selection:$other,optional:true)
             if loading { ProgressView("분석 구간 준비 중").controlSize(.small) }
             if let failure {
                 Text(failure).font(.callout).foregroundStyle(.red)
@@ -179,26 +176,19 @@ struct AnalysisPanel: View {
             result = AnalysisResult()
             let range = current.start...current.end
             do {
-                // Playback may replace the live snapshot as segments advance. Keep the
-                // prepared interval for all analyses within this sheet.
-                if preparedPlan != current.planID {
-                    prepared = nil
-                    preparedPlan = current.planID
-                }
-                if prepared == nil, let drive {
-                    let snapshot = try await drive.prepared(in: range)
-                    try Task.checkCancellation()
-                    guard !snapshot.pendingSignals else {
-                        failure = "분석 구간의 신호 준비가 완료되지 않았습니다."
-                        loading = false
-                        return
+                let selected=Set([current.path,current.other].filter{!$0.isEmpty})
+                var snapshot:DriveData?, otherSnapshot:DriveData?
+                if let drive {
+                    let plan=RoutePlan(drive.plan.files,dbc:drive.plan.dbcURL)
+                    snapshot=try await plan.analyze(selected,in:range)
+                    if current.comparison,let other=drive.comparison {
+                        otherSnapshot=try await RoutePlan(other.plan.files,dbc:other.plan.dbcURL).analyze([current.path],in:range)
                     }
-                    prepared = snapshot
                 }
-                let snapshot = prepared
-                let otherSnapshot = snapshot?.comparison
+                try Task.checkCancellation()
+                let primaryData=snapshot,secondaryData=otherSnapshot
                 let work = Task.detached(priority: .userInitiated) {
-                    Self.load(current, drive: snapshot, comparisonDrive: otherSnapshot)
+                    Self.load(current, drive: primaryData, comparisonDrive: secondaryData)
                 }
                 let value = await withTaskCancellationHandler(operation: { await work.value }, onCancel: { work.cancel() })
                 guard !Task.isCancelled else { return }

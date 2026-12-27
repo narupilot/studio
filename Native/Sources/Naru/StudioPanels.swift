@@ -7,6 +7,7 @@ struct StudioLayers: View {
     @State private var renaming: UUID?
     @State private var draft = ""
     @State private var dropTarget: UUID?
+    @State private var addingSignal=false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -31,12 +32,8 @@ struct StudioLayers: View {
                     Button("텍스트 추가") { model.addElement("텍스트") }
                     Button("도형 추가") { model.addElement("도형") }
                     Divider()
-                    if let drive = clock.drive {
-                        Menu("주행 신호 추가") {
-                            ForEach(drive.paths, id: \.self) { path in
-                                Button(path) { model.addSignal(path) }
-                            }
-                        }
+                    if clock.drive != nil {
+                        Button("주행 신호 추가…") {addingSignal=true}
                     } else {
                         Button("속도 추가") { model.addSignal("carState.vEgo") }
                         Button("가속도 추가") { model.addSignal("carState.aEgo") }
@@ -44,6 +41,9 @@ struct StudioLayers: View {
                         Button("목표 속도 추가") { model.addSignal("controlsState.targetSpeed") }
                     }
                 } label: { Image(systemName: "plus") }
+                .popover(isPresented:$addingSignal) {
+                    SignalPicker(directory:clock.directory) {model.addSignal($0);addingSignal=false}
+                }
                 Spacer()
                 Button { model.groupSelection() } label: { Image(systemName: "square.stack.3d.up") }.help("그룹화")
                 Button { model.ungroupSelection() } label: { Image(systemName: "square.stack") }.help("그룹 해제")
@@ -122,11 +122,7 @@ struct StudioInspector: View {
                             Toggle("화면 채우기",isOn:option(item,\.fillCamera,false))
                             Slider(value:option(item,\.cropZoom,1),in:1...4){Text("크롭")}
                         } else if item.kind != "텍스트" && item.kind != "도형" {
-                            Picker("신호", selection: binding(item.id, \.path, item.path)) {
-                                ForEach(availablePaths + (availablePaths.contains(item.path) ? [] : [item.path]), id: \.self) { path in
-                                    Text(signalName(path)).tag(path)
-                                }
-                            }
+                            SignalChooser(title:"신호",directory:clock.directory,selection:binding(item.id,\.path,item.path))
                         }
                         Divider()
                         Text("정렬").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
@@ -227,19 +223,6 @@ struct StudioInspector: View {
                     Label("세로 분배", systemImage: "distribute.vertical.center")
                 }
             }.font(.caption).disabled(model.selection.count < 3)
-        }
-    }
-    private var availablePaths: [String] { clock.drive?.paths ?? signalPaths }
-    private let signalPaths = ["carState.vEgo", "carState.aEgo", "carState.steeringAngleDeg", "controlsState.targetSpeed", "route.distance", "route.time"]
-    private func signalName(_ path: String) -> String {
-        switch path {
-        case "carState.vEgo": return "속도"
-        case "carState.aEgo": return "가속도"
-        case "carState.steeringAngleDeg": return "조향각"
-        case "controlsState.targetSpeed": return "목표 속도"
-        case "route.distance": return "주행 거리"
-        case "route.time": return "주행 시간"
-        default: return path
         }
     }
     private func option<T>(_ item:StudioItem,_ key:WritableKeyPath<StudioItem,T?>,_ fallback:T)->Binding<T> {

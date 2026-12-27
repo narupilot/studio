@@ -1,4 +1,5 @@
 import Testing
+import CoreMedia
 @testable import Naru
 
 @Suite @MainActor struct TimelineTests {
@@ -45,6 +46,33 @@ import Testing
         clock.pause()
         clock.setRange(.loop, nil)
         #expect(clock.loop == nil)
+    }
+
+    @Test func oneMediaClockSurvivesJumpsRateChangesAndLoops() throws {
+        let clock=RouteClock()
+        clock.reset(3600)
+        let base=try #require(clock.mediaTimebase)
+        let initial=clock.discontinuity
+        clock.seek(89.375)
+        #expect(clock.discontinuity != initial)
+        #expect(abs(CMTimebaseGetTime(base).seconds-89.375)<0.000001)
+        #expect(CMTimebaseGetRate(base)==0)
+        clock.toggle()
+        #expect(CMTimebaseGetRate(base)==1)
+        clock.playbackRate=2
+        #expect(CMTimebaseGetRate(base)==2)
+        let sameRun=clock.discontinuity
+        clock.advanceFrame(elapsed:0.01)
+        #expect(clock.discontinuity==sameRun)
+        clock.setRange(.loop,88...89.4)
+        clock.advanceFrame(elapsed:0.02)
+        #expect(clock.discontinuity != sameRun)
+        clock.pause()
+        #expect(clock.time==88)
+        #expect(CMTimebaseGetRate(base)==0)
+        #expect(abs(CMTimebaseGetTime(base).seconds-clock.time)<0.000001)
+        clock.seek(6.5)
+        #expect(abs(CMTimebaseGetTime(base).seconds-6.5)<0.000001)
     }
 
     @Test func navigationClampsAndFits() {

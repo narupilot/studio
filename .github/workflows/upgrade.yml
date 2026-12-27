@@ -31,8 +31,7 @@ jobs:
           gh release download "$prior" --dir "$dir"
           zip="naru-studio-${prior#v}-arm64.zip"
           (cd "$dir" && shasum -a 256 -c SHA256SUMS)
-          sig=$(python3 -c 'import sys,xml.etree.ElementTree as ET; print(ET.parse(sys.argv[1]).find(".//enclosure").attrib["{http://www.andymatuschak.org/xml-namespaces/sparkle}edSignature"])' "$dir/appcast.xml")
-          swift verify.swift "$dir/$zip" "$sig"
+          python3 release.py verify "$dir" "${prior#v}"
           ditto -x -k "$dir/$zip" "$dir"
           codesign --verify --deep --strict "$dir/naru studio.app"
           test "$(plutil -extract CFBundleShortVersionString raw -o - "$dir/naru studio.app/Contents/Info.plist")" = "${prior#v}"

@@ -3,16 +3,55 @@ import AppKit
 import UniformTypeIdentifiers
 import AVFoundation
 
+/// Shared requests keep the decoder bounded and cancel work when its last cell disappears.
+@MainActor private enum CatalogPreviewCache {
+    private struct Request {
+        let task: Task<CGImage?, Never>
+        var users: Set<UUID>
+    }
+    private static let images: NSCache<NSURL, CGImage> = {
+        let cache = NSCache<NSURL, CGImage>()
+        cache.countLimit = 96
+        return cache
+    }()
+    private static var requests: [URL: Request] = [:]
+
+    static func image(_ url: URL) async -> CGImage? {
+        if let cached = images.object(forKey: url as NSURL) { return cached }
+        guard !Task.isCancelled else { return nil }
+        let user = UUID()
+        let task: Task<CGImage?, Never>
+        if var request = requests[url] {
+            request.users.insert(user)
+            requests[url] = request
+            task = request.task
+        } else {
+            task = Task(priority: .utility) { try? await CatalogImages.shared.image(url) }
+            requests[url] = Request(task: task, users: [user])
+        }
+        return await withTaskCancellationHandler(operation: {
+            let result = await task.value
+            if let result, !task.isCancelled { images.setObject(result, forKey: url as NSURL) }
+            release(url, user: user)
+            return Task.isCancelled ? nil : result
+        }, onCancel: {
+            Task { @MainActor in release(url, user: user) }
+        })
+    }
+    private static func release(_ url: URL, user: UUID) {
+        guard var request = requests[url], request.users.remove(user) != nil else { return }
+        if request.users.isEmpty {
+            request.task.cancel()
+            requests.removeValue(forKey: url)
+        } else { requests[url] = request }
+    }
+}
+
 struct CatalogThumbnail: View {
     let id: Int
     var url: URL? = nil
     var live = false
     @State private var preview: NSImage?
-    private static let cache:NSCache<NSURL,NSImage> = {
-        let cache=NSCache<NSURL,NSImage>()
-        cache.countLimit=64
-        return cache
-    }()
     var body: some View {
         Group {
             if live {
@@ -26,14 +65,13 @@ struct CatalogThumbnail: View {
                 }
                 .aspectRatio(16/9, contentMode: .fit)
                 .clipShape(RoundedRectangle(cornerRadius: 4))
-                .task(id: url) {
+                .task(id: url, priority: .utility) {
                     preview = nil
                     guard let url else { return }
-                    if let image = Self.cache.object(forKey: url as NSURL) { preview = image; return }
-                    if let result = try? await CatalogImages.shared.image(url), !Task.isCancelled {
-                        let image = NSImage(cgImage: result, size: .zero)
-                        Self.cache.setObject(image, forKey: url as NSURL)
-                        preview = image
+                    // The model selects road-facing cameras only. Reject driver files as a second guard.
+                    guard mediaSource(url.lastPathComponent) != "Driver" else { return }
+                    if let result = await CatalogPreviewCache.image(url), !Task.isCancelled {
+                        preview = NSImage(cgImage: result, size: .zero)
                     }
                 }
             } else { illustration }
@@ -91,6 +129,7 @@ struct CatalogView: View {
     @Bindable var model: CatalogModel
     var open: ([Int]) -> Void
     var index: ([Int]) -> Void
+    var choose: (() -> Void)? = nil
     @State private var request: CatalogRequest?
     @State private var showingSettings = false
     @FocusState private var focused: Bool
@@ -100,13 +139,24 @@ struct CatalogView: View {
             controls
             Divider()
             if model.visible.isEmpty {
-                ContentUnavailableView("표시할 주행이 없습니다", systemImage: "film", description: Text("검색어나 필터를 변경해 보세요."))
+                ContentUnavailableView {
+                    Label(model.records.isEmpty ? "아직 등록된 주행이 없습니다" : "표시할 주행이 없습니다", systemImage: "film.stack")
+                } description: {
+                    Text(model.records.isEmpty ? "원본 폴더나 파일을 가져와 라이브러리를 시작하세요." : "검색어나 필터를 변경해 보세요.")
+                } actions: {
+                    if model.records.isEmpty, let choose {
+                        Button("원본 가져오기…", action: choose).buttonStyle(.borderedProminent)
+                    } else if !model.records.isEmpty {
+                        Button("필터 지우기") { model.query = ""; model.scope = .all; model.collection = nil }
+                    }
+                }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 ScrollViewReader { proxy in
                     Group {
                         if model.gallery { gallery } else { table }
                     }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                     .onChange(of: model.anchor) { _, id in
                         if let id { withAnimation(.easeOut(duration: 0.12)) { proxy.scrollTo(id) } }
                     }
@@ -121,6 +171,7 @@ struct CatalogView: View {
             .font(.caption).foregroundStyle(.secondary)
             .padding(.horizontal, 14).padding(.vertical, 8)
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .focusable()
         .focused($focused)
         .focusEffectDisabled()
@@ -141,10 +192,8 @@ struct CatalogView: View {
 
     private var controls: some View {
         HStack(spacing: 12) {
-            Picker("보기", selection: $model.gallery) {
-                Image(systemName: "list.bullet").tag(false).help("목록")
-                Image(systemName: "square.grid.2x2").tag(true).help("갤러리")
-            }.pickerStyle(.segmented).labelsHidden().frame(width: 76)
+            WorkspaceSearch(prompt:"주행 검색",text:$model.query)
+                .frame(minWidth:100,idealWidth:200,maxWidth:260)
             Spacer(minLength: 4)
             Menu {
                 Picker("정렬 기준", selection: $model.sort) {
@@ -172,7 +221,9 @@ struct CatalogView: View {
 
     private var table: some View {
         let ids = model.visible
-        return ScrollView([.horizontal, .vertical]) {
+        return GeometryReader { geometry in
+        let width = max(geometry.size.width, model.columns.reduce(CGFloat.zero) { $0 + model.width($1) })
+        ScrollView([.horizontal, .vertical]) {
             LazyVStack(alignment: .leading, spacing: 0, pinnedViews: [.sectionHeaders]) {
                 Section {
                     ForEach(Array(ids.enumerated()), id: \.element) { position, id in
@@ -192,7 +243,7 @@ struct CatalogView: View {
                                     }
                                     Spacer(minLength: 0)
                                 }
-                                .frame(width: model.width(col), height: 30, alignment: .leading)
+                                    .frame(width: max(20, model.width(col) - 8), height: 30, alignment: .leading)
                                 .padding(.leading, 8)
                             }.buttonStyle(.plain)
                         }
@@ -202,10 +253,14 @@ struct CatalogView: View {
                     .background(.regularMaterial)
                 }
             }
+            .frame(width: width, alignment: .leading)
+        }
+        .defaultScrollAnchor(.topLeading)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         }
     }
     private func groupLabel(_ id: Int) -> some View {
-        Text(String(model.dateText(id).prefix(5)))
+        Text(String(model.dateText(id).prefix(10)))
             .font(.caption.weight(.semibold)).foregroundStyle(.secondary)
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(8).background(.quaternary.opacity(0.4))
@@ -221,9 +276,17 @@ struct CatalogView: View {
                             Text(model.name(id)).lineLimit(1).truncationMode(.middle)
                             if model.records[id]?.protected == true { Image(systemName: "lock.fill").font(.caption2) }
                         }
-                    case .date: Text(model.dateText(id)).monospacedDigit()
+                    case .date:
+                        HStack(spacing: 4) {
+                            if model.records[id]?.dateFromName == false, model.records[id]?.deviceDate == nil {
+                                Image(systemName: "doc").foregroundStyle(.secondary).accessibilityHidden(true)
+                            }
+                            Text(model.dateText(id)).monospacedDigit().lineLimit(1)
+                        }.help(model.dateSource(id))
+                         .accessibilityElement(children: .combine)
+                         .accessibilityLabel(model.dateSource(id) + " " + model.dateText(id))
                     case .duration: Text(model.durationText(id)).monospacedDigit()
-                    case .size: Text("\(Int(model.size(id))) MB").monospacedDigit()
+                    case .size: Text(model.sizeText(id)).monospacedDigit().lineLimit(1)
                     case .status:
                         HStack(spacing: 5) {
                             Circle().fill(statusColor(id)).frame(width: 7, height: 7)
@@ -247,7 +310,9 @@ struct CatalogView: View {
     }
     private func statusColor(_ id: Int) -> Color {
         guard let r = model.records[id] else { return .secondary }
-        return !r.connected || r.completeness == .partial ? .orange : r.integrity == .damaged ? .red : .green
+        if r.integrity == .damaged { return .red }
+        if !r.connected || r.completeness == .partial { return .orange }
+        return r.integrity == .verified ? .green : .secondary
     }
     private var gallery: some View {
         let ids = model.visible

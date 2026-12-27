@@ -85,6 +85,14 @@ enum StudioMovieExporter {
         guard writer.startWriting() else { throw writer.error ?? failure("영상 인코더를 시작할 수 없습니다.") }
         writer.startSession(atSourceTime: .zero)
         let count = Int(ceil(span * Double(settings.fps)))
+        let plan = scene.drive.map { RoutePlan($0.plan.files,dbc:$0.plan.dbcURL) }
+        let demand=StreamDemand(paths:StudioScene.channels(scene.items),browse:false,positions:false,
+                                traceSeconds:StudioScene.traceLength(scene.items))
+        if let plan, let end=try await plan.extent(), settings.range.upperBound>end+0.001 {
+            throw DriveFailure("출력 범위가 확인된 주행 길이를 초과합니다. 종료 시각을 확인하세요.")
+        }
+        var current=scene
+        var loaded:ClosedRange<Double>?
         progress(0)
         for frame in 0..<count {
             try Task.checkCancellation()
@@ -98,7 +106,14 @@ enum StudioMovieExporter {
                 throw failure("영상 버퍼를 할당할 수 없습니다.")
             }
             let time = settings.range.lowerBound + Double(frame)/Double(settings.fps)
-            try draw(scene, into: pixel, time: time, width: settings.width, height: settings.height)
+            if let plan, loaded?.contains(time) != true {
+                let window=try await plan.snapshot(at:time,demand:demand,neighbors:true)
+                current=StudioScene(items:scene.items,drive:window,duration:scene.duration)
+                if let active=window.activeRange,active.contains(time) {loaded=active}
+                else if !window.hasLogs {loaded=time...max(time,floor(time/60)*60+60-0.000001)}
+                else {loaded=time...max(time,min(time+0.5,window.media.times.first(where:{$0>time}) ?? time+0.5))}
+            }
+            try draw(current, into: pixel, time: time, width: settings.width, height: settings.height)
             guard adaptor.append(pixel, withPresentationTime: CMTime(value: Int64(frame), timescale: Int32(settings.fps))) else {
                 throw writer.error ?? failure("영상 프레임을 기록하지 못했습니다.")
             }
@@ -194,12 +209,7 @@ struct ExportSheet: View {
         let scene = StudioScene(items: model.items, drive: clock.drive, duration: clock.duration)
         let settings = StudioMovieSettings(url: url, range: start...end, fps: fps, height: height, codec: codec, quality: quality)
         submit(url.lastPathComponent) { progress in
-            let ready=try await scene.drive?.prepared(in:settings.range)
-            if let ready,settings.range.upperBound>ready.duration+0.001 {
-                throw DriveFailure("출력 범위가 확인된 주행 길이를 초과합니다. 종료 시각을 확인하세요.")
-            }
-            let frozen=StudioScene(items:scene.items,drive:ready,duration:scene.duration)
-            try await StudioMovieExporter.write(scene:frozen, settings:settings, progress:progress)
+            try await StudioMovieExporter.write(scene:scene,settings:settings,progress:progress)
         }
         dismiss()
     }

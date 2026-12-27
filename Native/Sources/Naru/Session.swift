@@ -6,7 +6,21 @@ enum Space: String, CaseIterable, Identifiable {
     var id: Self { self }
 }
 @Observable @MainActor final class Session {
-    var space = Space.library
+    @ObservationIgnored var didChangeSpace: (() -> Void)?
+    var space = Space.library {
+        didSet {
+            guard oldValue != space else{return}
+            clock.hover=nil
+            if space != .studio {studio.clean=false}
+            if space == .library {
+                clock.pause()
+                refresh()
+                clock.overview.reset()
+                clock.cursor.reset()
+            }
+            didChangeSpace?()
+        }
+    }
     let clock = RouteClock()
     let bench = BenchModel()
     let studio = StudioModel()
@@ -14,12 +28,15 @@ enum Space: String, CaseIterable, Identifiable {
     var jobs=Jobs()
     var devices=false
     var dbc:URL?
+    @ObservationIgnored private var loadingDBC:Task<Void,Never>?
     @ObservationIgnored var preparation:Task<Void,Never>?
+    @ObservationIgnored private var stepping:Task<Void,Never>?
     @ObservationIgnored var window:Range<Double> = 0..<0
     @ObservationIgnored var otherPlan:RoutePlan?
     @ObservationIgnored var requestID=UUID()
-    @ObservationIgnored private var currentDemand:Bool?
+    @ObservationIgnored private var currentDemand:StreamDemand?
     @ObservationIgnored private var predicted=false
+    @ObservationIgnored private var lastInteractiveRead: ContinuousClock.Instant?
     var opened: [Int] = []
     var title = ""
     var error: String?
@@ -28,14 +45,44 @@ enum Space: String, CaseIterable, Identifiable {
     var inspectors: [Space: Bool] = [:]
     var compact=false
     var inspector:Bool { get { inspectors[space] ?? (space != .bench && !compact) } set { inspectors[space] = newValue } }
+    func toggleSidebar() {
+        let show = side[space] == .detailOnly || (compact && inspector)
+        side[space] = show ? .all : .detailOnly
+        if show && compact {inspector=false}
+    }
     var presentation = false
     var exportSheet = false
     var failSave = false
     var monitor: Any?
-    var clean: Bool { space == .studio && studio.clean }
+    var clean: Bool { studio.clean && space == .studio }
+    var showsSidebar:Bool {!clean && !(compact && inspector) && side[space] != .detailOnly}
+    var showsInspector:Bool {!clean && inspector}
     init(catalog:CatalogModel?=nil) {
         self.catalog=catalog ?? CatalogModel()
         bench.preset(3)
+        observeRequests()
+    }
+
+    /// Session ownership makes panel subscriptions independent of the render
+    /// life cycle. Re-arm once per change burst and skip pure layout changes.
+    private struct Inputs:Equatable {
+        let space:Space
+        let demand:StreamDemand
+        let overview:OverviewSelection
+        let range:ClosedRange<Double>
+    }
+    @ObservationIgnored private var inputs:Inputs?
+    private func observeRequests() {
+        let next=withObservationTracking {
+            Inputs(space:space,demand:demand,overview:overviewSelection,range:clock.viewport)
+        } onChange: { [weak self] in
+            Task { @MainActor [weak self] in self?.observeRequests() }
+        }
+        let old=inputs
+        inputs=next
+        guard let old,old != next,space != .library else{return}
+        if old.space != space || old.demand != next.demand {refresh()}
+        if old.space != space || old.range != next.range || old.overview != next.overview {updateOverview()}
     }
     func choose(copy:Bool){
         let panel=NSOpenPanel()
@@ -49,18 +96,43 @@ enum Space: String, CaseIterable, Identifiable {
     func ingest(_ url:URL,copy:Bool){
         let catalog=catalog
         jobs.submit("가져오기 · "+url.lastPathComponent){ _ in
-            let ids=try await catalog.ingest(url,copy:copy)
-            catalog.selected=Set(ids)
+            _=try await catalog.ingest(url,copy:copy)
         }
     }
     func selectDBC(){
         let p=NSOpenPanel()
         p.allowedContentTypes=[UTType(filenameExtension:"dbc") ?? .data]
-        if p.runModal() == .OK,let url=p.url {dbc=url; if !opened.isEmpty {load(opened)} }
+        if p.runModal() == .OK,let url=p.url {applyDBC(url)}
+    }
+    func applyDBC(_ url:URL) {
+        guard let active=clock.drive else{error="먼저 주행을 여세요.";return}
+        loadingDBC?.cancel()
+        let other=otherPlan,t=clock.time,selection=demand
+        loadingDBC=Task.detached(priority:.userInitiated) { [weak self] in
+            do {
+                let replacement=RoutePlan(active.plan.files,dbc:url)
+                let loaded=try await replacement.snapshot(at:t,demand:selection)
+                try Task.checkCancellation()
+                await self?.installDBC(url,loaded:loaded,replacing:active.plan,other:other,issue:nil)
+            } catch {
+                guard !Task.isCancelled else{return}
+                await self?.installDBC(url,loaded:nil,replacing:active.plan,other:other,issue:error.localizedDescription)
+            }
+        }
+    }
+    private func installDBC(_ url:URL,loaded:DriveData?,replacing previous:RoutePlan,other:RoutePlan?,issue:String?) {
+        guard !Task.isCancelled,clock.drive?.plan === previous,space == .bench else{return}
+        guard let loaded else {error="DBC를 적용하지 못했습니다. " + (issue ?? "") + " 기존 데이터는 유지됩니다.";return}
+        dbc=url
+        otherPlan=other.map{RoutePlan($0.files,dbc:url)}
+        clock.overview.reset()
+        clock.drive=loaded
+        refresh(force:true)
     }
     private func load(_ ids:[Int]){
         guard ids.count<=2,let first=ids.first else {error="비교할 주행 두 개를 선택하세요.";return}
-        preparation?.cancel();currentDemand=nil
+        preparation?.cancel();currentDemand=nil;lastInteractiveRead=nil
+        loadingDBC?.cancel();stepping?.cancel()
         clock.moved=nil
         let files=catalog.files(first)
         let plan=RoutePlan(files,dbc:dbc)
@@ -81,83 +153,199 @@ enum Space: String, CaseIterable, Identifiable {
         var transaction=Transaction(animation:nil)
         transaction.disablesAnimations=true
         withTransaction(transaction){space = .bench}
+        clock.stepBeyondWindow={ [weak self] forward in self?.stepBeyond(forward) }
         clock.moved={ [weak self] t in
-            guard let self else{return}
-            if !self.window.contains(t) {self.refresh(force:true,predict:self.clock.playing && t.truncatingRemainder(dividingBy:60)>38)}
-            else if !self.predicted && self.clock.playing && t>=self.window.upperBound-22 {
+            guard let self, self.space != .library else{return}
+            if self.stepping != nil {self.stepping?.cancel();self.stepping=nil}
+            if !self.window.contains(t) {
+                self.refresh(force:true,interactive:!self.clock.playing)
+            } else if !self.predicted && self.clock.playing && t>=self.window.upperBound-8 {
                 self.refresh(force:true,predict:true)
             }
         }
         refresh()
     }
-    var wantsSignals:Bool {
-        if space == .studio {return true}
-        if space != .bench {return false}
-        return bench.panels.values.contains{ panel in
-            (bench.maximized==nil || bench.maximized==panel.id) &&
-            (panel.kind != .camera && panel.kind != .map || panel.statusHUD==true)
-        }
-    }
-    func refresh(force:Bool=false,predict:Bool=false){
-        guard catalog.isLive,let initial=clock.drive else{return}
-        if space == .library {preparation?.cancel();currentDemand=nil;return}
-        if !force,currentDemand==wantsSignals {return}
-        currentDemand=wantsSignals;predicted=predict
-        preparation?.cancel()
-        let token=UUID()
-        requestID=token
-        let t=clock.time,signals=wantsSignals,plan=initial.plan,other=otherPlan
-        let estimate=floor(t/60)*60
-        window=estimate..<(estimate+60)
-        clock.panelError=nil
-        preparation=Task { [weak self] in
+
+    private func stepBeyond(_ forward:Bool) {
+        guard let drive=clock.drive,let loaded=drive.media.segmentRange,!drive.partial else{return}
+        stepping?.cancel()
+        let time=clock.time
+        stepping=Task { [weak self] in
             do {
-                if t>0 {try await Task.sleep(for:.milliseconds(55))}
-                var comparison=initial.comparison
-                var stages:[RoutePlan.Stage]=[.timing]
-                if signals {stages.append(.signals)}
-                stages.append(.prefetch)
-                if signals && predict {stages.append(.neighborSignals)}
-                for stage in stages {
-                    try Task.checkCancellation()
-                    if stage == .neighborSignals {try await Task.sleep(for:.milliseconds(300));guard self?.clock.playing==true else{return}}
-                    if let other,signals,stage == .prefetch {
-                        comparison=try await other.snapshot(at:t,stage:.signals)
-                    }
-                    let snapshot:DriveData
-                    do {snapshot=try await plan.snapshot(at:t,stage:stage,comparison:comparison)}
-                    catch where stage == .prefetch || stage == .neighborSignals {return}
-                    try Task.checkCancellation()
-                    guard let self,self.requestID==token,self.space != .library else{return}
-                    self.clock.drive=snapshot
-                    if !initial.readyTimes,stage == .timing,self.clock.time==0,!self.clock.playing,
-                       let start=snapshot.media.coverage["Road"]?.first?.lowerBound ?? snapshot.media.times.first,
-                       start>0,start<2 {self.clock.seek(start)}
-                    self.clock.gpsMissing=snapshot.gps.isEmpty
-                    if snapshot.exactEnd {self.clock.refineDuration(snapshot.duration)}
-                    if let interval=snapshot.activeRange,interval.contains(t) {
-                        if !interval.contains(self.clock.time),self.clock.time != t,stage == .timing {
-                            self.refresh(force:true);return
-                        }
-                        self.window=interval.lowerBound..<max(interval.lowerBound,interval.upperBound.nextUp)
-                    }
-                    if stage == .prefetch,signals,snapshot.focus==plan.files.first?.segment,let first=self.opened.first {
-                        self.catalog.update([first]){r in
-                            if snapshot.exactEnd {r.seconds=snapshot.duration}
-                            r.gps = r.gps || !snapshot.gps.isEmpty
-                            r.logDetails=snapshot.metadata.filter {["deviceType","version","gitCommit","gitBranch","carFingerprint"].contains($0.key)}
-                            if snapshot.metadata["incompleteSegments"] != "[]" {r.completeness = .partial}
-                        }
-                    }
-                    if !snapshot.hasLogs {break}
-                }
+                let next=try await drive.plan.nextFrame(after:time,forward:forward,loaded:loaded)
+                guard !Task.isCancelled,let self,self.space != .library,self.clock.drive?.plan === drive.plan,
+                      self.clock.time==time,!self.clock.playing,let next else{return}
+                self.clock.seek(next)
             } catch {
-                guard !Task.isCancelled,let self,self.requestID==token else{return}
-                self.clock.panelError=error.localizedDescription
+                if !Task.isCancelled {self?.clock.panelError=error.localizedDescription}
             }
         }
     }
 
+    var overviewSelection:OverviewSelection {
+        var view=OverviewSelection()
+        if space == .bench {
+            for p in bench.panels.values where bench.maximized==nil || bench.maximized==p.id {
+                if p.kind == .camera {view.visibleCamera=true}
+                if p.kind == .graph {view.paths.formUnion(p.paths)}
+                if p.kind == .map {view.positions=true}
+            }
+        }
+        if space != .library && clock.tracksExpanded {
+            let tracks=Set(clock.tracks).subtracting(clock.hiddenTracks).subtracting(clock.collapsedTracks)
+            if tracks.contains(.speed) {view.paths.insert("carState.vEgo")}
+            if tracks.contains(.motion) {view.paths.insert("carState.aEgo")}
+            if tracks.contains(.position) {view.positions=true}
+            view.cameras=tracks.contains(.video)
+        }
+        return view
+    }
+    func updateOverview() {
+        let selection=overviewSelection
+        clock.cursorPaths=space == .bench ? selection.paths:[]
+        clock.cursor.inspect(clock.hover,source:clock.drive,paths:clock.cursorPaths)
+        guard !selection.empty else {clock.overview.reset();return}
+        guard let seed=clock.drive,!seed.partial,seed.readyTimes,clock.durationKnown else{return}
+        clock.overview.request(selection,at:clock.viewport,seed:seed)
+    }
+    var demand:StreamDemand {
+        guard space != .library else {return .bounds}
+        var result=StreamDemand.playback
+        if space == .studio {
+            result.paths.formUnion(StudioScene.channels(studio.items))
+            result.traceSeconds=StudioScene.traceLength(studio.items)
+            return result
+        }
+        for panel in bench.panels.values where bench.maximized==nil || bench.maximized==panel.id {
+            switch panel.kind {
+            case .camera:
+                if panel.statusHUD == true {
+                    result.paths.formUnion(["selfdriveState.active","selfdriveState.enabled","controlsState.active",
+                        "controlsState.enabled","carState.steeringAngleDeg","carControl.latActive","carControl.longActive",
+                        "carState.leftBlinker","carState.rightBlinker","carState.brakePressed","carState.gasPressed"])
+                }
+            case .graph: result.paths.formUnion(panel.paths)
+            case .can: result.packets=true
+            case .prediction: result.model=true
+            case .map: break
+            }
+        }
+        return result
+    }
+
+    private func accept(_ data:DriveData, at requested:Double, token:UUID) {
+        guard requestID==token, space != .library, !Task.isCancelled else{return}
+        let first = clock.drive?.readyTimes != true
+        if !data.partial, let slice = data.slices.first(where: { $0.id == data.focus }) {
+            data.plan.cameraWindows.record(slice, media: data.media)
+        }
+        clock.drive=data
+        #if DEBUG
+        LoadMetrics.ready(data)
+        #endif
+        clock.gpsMissing=data.gps.isEmpty
+        if first && requested==0 && clock.time==0 && !clock.playing,
+           let start=data.media.times.first,start>0,start<2 {clock.seek(start)}
+        guard !data.partial else {return}
+        if let interval=data.gap ?? data.activeRange,interval.contains(requested) {
+            window=interval.lowerBound..<interval.upperBound.nextUp
+            if !interval.contains(clock.time),clock.time != requested {refresh(force:true);return}
+        }
+        if data.exactEnd {clock.refineDuration(data.duration)}
+    }
+
+    func refresh(force:Bool=false,predict:Bool=false,interactive:Bool=false) {
+        guard catalog.isLive,let initial=clock.drive else{return}
+        if space == .library {
+            preparation?.cancel();stepping?.cancel();loadingDBC?.cancel()
+            currentDemand=nil
+            return
+        }
+        let request=demand
+        // A normal click starts immediately. During a continuous drag across
+        // files, coalesce the heavy log work for one display interval. Cameras
+        // can use previously observed capture times without waiting for this.
+        let now = ContinuousClock.now
+        let burst = interactive && lastInteractiveRead.map { $0.duration(to: now) < .milliseconds(42) } == true
+        lastInteractiveRead = interactive ? now : nil
+        if !force,currentDemand==request {return}
+        currentDemand=request
+        predicted=predict
+        preparation?.cancel()
+        let token=UUID()
+        requestID=token
+        let t=clock.time,plan=initial.plan,other=otherPlan
+        if !predict && (initial.readyTimes==false || !window.contains(t)) {
+            let estimate=floor(t/60)*60
+            window=estimate..<(estimate+60)
+        }
+        clock.panelError=nil
+        let opening = !initial.readyTimes && t==0
+        let early:RoutePlan.EarlyWindow?
+        let cameras=bench.root.ids.compactMap { id -> String? in
+            guard bench.maximized==nil || id==bench.maximized,
+                  let panel=bench.panels[id],panel.kind == .camera else{return nil}
+            return panel.source
+        }
+        if opening {
+            early = { [weak self] data in
+                self?.accept(data,at:t,token:token)
+            }
+        } else { early=nil }
+        preparation=Task.detached(priority:predict ? .utility : .userInitiated) { [weak self] in
+            do {
+                try Task.checkCancellation()
+                if burst { try await Task.sleep(for: .milliseconds(22)) }
+                let data=try await plan.snapshot(at:t,demand:request,neighbors:predict,prime:opening ? cameras : [],early:early)
+                try Task.checkCancellation()
+                await self?.accept(data,at:t,token:token)
+                if let other {
+                    let secondary=try await other.snapshot(at:t,demand:request,neighbors:predict)
+                    let paired=try await plan.snapshot(at:t,demand:request,comparison:secondary)
+                    try Task.checkCancellation()
+                    await self?.accept(paired,at:t,token:token)
+                }
+                let end = try? await plan.extent()
+                try Task.checkCancellation()
+                await self?.finish(data,end:end,token:token)
+            } catch is CancellationError {return}
+            catch {
+                guard !Task.isCancelled else{return}
+                await self?.failed(error.localizedDescription,token:token)
+            }
+        }
+    }
+
+    private func failed(_ message:String,token:UUID) {
+        guard requestID==token,space != .library else{return}
+        clock.panelError=message
+        currentDemand=nil
+    }
+
+    private func finish(_ data:DriveData,end:Double?,token:UUID) {
+        guard requestID==token,space != .library else{return}
+        if let end,end>0 {clock.refineDuration(end)}
+        updateOverview()
+        guard let first = opened.first, let existing = catalog.records[first] else { return }
+        if !data.hasLogs {
+            guard let end, end > 0, existing.seconds != end || existing.estimatedSeconds != true else { return }
+            catalog.recordDetails(first, for: data.plan.files) {
+                $0.seconds = end
+                $0.estimatedSeconds = true
+            }
+            return
+        }
+        guard data.focus == data.plan.files.first?.segment else { return }
+        let details=data.metadata.filter {["deviceType","version","gitCommit","gitBranch","carFingerprint","initWallTimeNS","initMonoTimeNS"].contains($0.key)}
+        if let end, existing.seconds == end, existing.estimatedSeconds != true,
+           existing.logDetails == details, existing.gps || data.gps.isEmpty { return }
+        catalog.recordDetails(first,for:data.plan.files){r in
+            if let end {r.seconds=end;r.estimatedSeconds=false}
+            r.gps = r.gps || !data.gps.isEmpty
+            r.logDetails=details
+            if data.metadata["incompleteSegments"] != "[]" {r.completeness = .partial}
+        }
+    }
     func open(_ ids:[Int]) {
         guard let first = ids.first else { return }
         guard !ids.contains(where:{catalog.records[$0]?.integrity == .damaged && catalog.isLive}) else {error="무결성 검사 실패 · 원본 위치를 확인하세요.";return}
@@ -166,7 +354,16 @@ enum Space: String, CaseIterable, Identifiable {
             return
         }
         if catalog.isLive {
-            if opened==ids && clock.drive?.plan.files == catalog.files(first) {space = .bench;refresh()} else {load(ids)}
+            // A comparison can be relinked independently of the primary route.
+            // Never carry a decoder or a cache across a changed source list.
+            if opened == ids, clock.drive?.plan.files == catalog.files(first),
+               otherPlan?.files == ids.dropFirst().first.map(catalog.files) {
+                title = ids.map { catalog.name($0) }.joined(separator: " ↔ ")
+                space = .bench
+                refresh()
+            } else {
+                load(ids)
+            }
             return
         }
         if let r=catalog.records[first] {
@@ -210,6 +407,7 @@ enum Space: String, CaseIterable, Identifiable {
         }
     }
     func bindKeys(window:NSWindow) {
+        clock.bind(window)
         if let monitor { NSEvent.removeMonitor(monitor) }
         monitor = NSEvent.addLocalMonitorForEvents(matching:.keyDown) { [weak self,weak window] e in
             guard let self, let window, window.isKeyWindow, window.attachedSheet == nil,

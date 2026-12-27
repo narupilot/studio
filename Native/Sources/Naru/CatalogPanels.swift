@@ -2,6 +2,40 @@ import SwiftUI
 import AppKit
 import UniformTypeIdentifiers
 
+private struct CatalogSourceSummary: Identifiable, Sendable {
+    let id: String
+    let icon: String
+    let segments: Int
+    let files: Int
+
+    static func make(_ sources: [SourceFile]) -> [Self] {
+        var groups: [String: (Set<Int>, Int)] = [:]
+        for source in sources {
+            let name = source.name.lowercased()
+            let category: String
+            if name.contains("rlog") { category = "주행 로그" }
+            else if name.contains("qlog") { category = "요약 로그" }
+            else {
+                switch mediaSource(source.name) {
+                case "Road": category = "전방 카메라"
+                case "Wide": category = "광각 카메라"
+                case "Driver": category = "운전자 카메라"
+                case "QCamera": category = "저해상도 카메라"
+                default: category = "기타 원본"
+                }
+            }
+            groups[category, default: ([], 0)].0.insert(source.segment)
+            groups[category, default: ([], 0)].1 += 1
+        }
+        let order = ["전방 카메라", "광각 카메라", "저해상도 카메라", "운전자 카메라", "주행 로그", "요약 로그", "기타 원본"]
+        return order.compactMap { name in
+            guard let group = groups[name] else { return nil }
+            let icon = name.contains("카메라") ? "video" : name.contains("로그") ? "doc.text" : "doc"
+            return Self(id: name, icon: icon, segments: group.0.count, files: group.1)
+        }
+    }
+}
+
 struct CatalogSidebar: View {
     @Bindable var model: CatalogModel
     var body: some View {
@@ -52,6 +86,13 @@ struct CatalogInspector: View {
     @Bindable var model: CatalogModel
     @State private var nameDraft = ""
     @State private var relinkError: String?
+    @State private var sourceResult: (id: Int, summaries: [CatalogSourceSummary])?
+    private struct SourceKey: Equatable {
+        let id: Int
+        let count: Int
+        let first: URL?
+        let last: URL?
+    }
     @FocusState private var nameFocused: Bool
     private var id: Int? { model.selection.count == 1 ? model.selection.first : nil }
     var body: some View {
@@ -61,7 +102,8 @@ struct CatalogInspector: View {
                     CatalogThumbnail(id: id, url: model.videoURL(id), live: model.isLive)
                     VStack(alignment: .leading, spacing: 5) {
                         Text(model.name(id)).font(.headline)
-                        Text(model.filename(id)).font(.caption.monospaced()).foregroundStyle(.secondary).textSelection(.enabled)
+                        Text("\(record.sources.count)개 원본")
+                            .font(.caption).foregroundStyle(.secondary)
                     }
                     Divider()
                     Text("주행 정보").font(.headline)
@@ -71,9 +113,22 @@ struct CatalogInspector: View {
                         .onAppear { nameDraft = model.name(id) }
                         .onChange(of: id) { _, newID in nameDraft = model.name(newID) }
                         .onChange(of: nameFocused) { _, focused in if !focused { commitName(id) } }
-                    detail("기록 / 파일 일시", model.dateText(id))
+                    detail(model.dateSource(id), model.dateText(id))
                     detail("길이", model.durationText(id))
-                    detail("크기", "\(Int(model.size(id))) MB")
+                    detail("크기", model.sizeText(id))
+                    if let sourceResult, sourceResult.id == id, !sourceResult.summaries.isEmpty {
+                        Divider()
+                        Text("원본 구성").font(.headline)
+                        ForEach(sourceResult.summaries) { source in
+                            HStack(spacing: 8) {
+                                Image(systemName: source.icon).foregroundStyle(.secondary).frame(width: 17)
+                                Text(source.id)
+                                Spacer(minLength: 4)
+                                Text("\(source.segments)개 구간")
+                                    .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                            }.font(.callout)
+                        }
+                    }
                     if let w=record.width,let h=record.height {detail("해상도","\(w) × \(h)")}
                     if let fps=record.fps,fps>0 {detail("프레임 속도",String(format:"%.2f fps",fps))}
                     if let info=record.logDetails {
@@ -91,9 +146,17 @@ struct CatalogInspector: View {
                     Text("상태").font(.headline)
                     status("원본 연결", record.connected ? "연결됨" : "연결 끊김", good: record.connected)
                     status("영상", record.video ? "있음" : "확인 필요", good: record.video)
-                    status("오디오", record.audio ? "있음" : "없음", good: record.audio)
+                    status("오디오", record.audio ? "있음" : (record.indexed ? "없음" : "미확인"), good: record.audio)
                     status("GPS", record.gps ? "기록됨" : (record.indexed ? "유효 위치 없음" : "미확인"), good: record.gps)
                     status("무결성", record.integrity.rawValue, good: record.integrity == .verified)
+                    if record.integrity == .baseline {
+                        Text("현재 파일의 해시를 기준으로 저장했습니다. 다시 검증하면 변경 여부를 확인합니다.")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                    if record.integrity == .unchecked {
+                        Text("선택 작업에서 원본 무결성을 검증하면 기준 해시를 저장합니다.")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
                     status("동기화", record.sync.rawValue, good: record.sync == .synced)
                     status("완전성", record.completeness.rawValue, good: record.completeness == .complete)
                     if let path = record.relinkPath {
@@ -114,6 +177,12 @@ struct CatalogInspector: View {
                         set: { value in model.update([id]) { $0.note = value } }
                     ), axis: .vertical).lineLimit(3...6)
                 }.padding(16)
+                .task(id: SourceKey(id: id, count: record.sources.count, first: record.sources.first?.url, last: record.sources.last?.url)) {
+                    let input = record.sources
+                    let summaries = await Task.detached(priority: .utility) { CatalogSourceSummary.make(input) }.value
+                    guard !Task.isCancelled else { return }
+                    sourceResult = (id, summaries)
+                }
             } else {
                 ContentUnavailableView(
                     model.selection.isEmpty ? "선택된 주행 없음" : "\(model.selection.count)개 주행 선택됨",
@@ -218,10 +287,10 @@ struct CatalogActionSheet: View {
                             VStack(alignment: .leading, spacing: 8) {
                                 CatalogThumbnail(id: id, url: model.videoURL(id), live: model.isLive)
                                 Text(model.name(id)).font(.headline)
-                                Text("기록 / 파일 · " + model.dateText(id))
+                                Text(model.dateSource(id) + " · " + model.dateText(id))
                                 Text("길이 · " + model.durationText(id))
                                 Text("상태 · " + model.statusText(id))
-                                Text("크기 · \(Int(model.size(id))) MB")
+                                Text("크기 · " + model.sizeText(id))
                             }.font(.callout).frame(width: 170, alignment: .leading)
                         }
                     }

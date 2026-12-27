@@ -28,6 +28,9 @@ struct RouteTimeline: View {
     @Bindable var clock: RouteClock
     var studio: Bool
     @State private var height: Double
+    @AppStorage("workbench.expandedTimeline") private var benchExpanded=false
+    @AppStorage("studio.expandedTimeline") private var studioExpanded=false
+    private var expanded:Bool {studio ? studioExpanded:benchExpanded}
     @State private var editingMarker: RouteMarker?
     @State private var resizeOrigin: Double?
     @State private var draggedTrack: RouteTrack?
@@ -40,15 +43,16 @@ struct RouteTimeline: View {
     }
 
     private var visibleRanges: [RouteRangeKind] {
-        studio ? RouteRangeKind.allCases : [.analysis]
+        studio ? [.output,.analysis,.loop] : [.analysis,.loop,.output]
     }
 
     var body: some View {
         VStack(spacing: 0) {
-            resizeHandle
+            if expanded {resizeHandle}
             toolbar
-            Divider()
-            ScrollView(.vertical) {
+            if expanded {
+                Divider()
+                ScrollView(.vertical) {
             HStack(alignment: .top, spacing: 0) {
                 VStack(spacing: 0) {
                     Text("타임라인")
@@ -96,9 +100,29 @@ struct RouteTimeline: View {
             }
             .frame(height: contentHeight)
             }
-            .frame(height: height)
+                .frame(height: height)
+            } else {
+                GeometryReader { geo in
+                    let axis=TimeAxis(range:clock.viewport,width:geo.size.width)
+                    ruler(axis,width:geo.size.width)
+                        .overlay(alignment:.bottom) {ProgressLine(clock:clock,axis:axis).allowsHitTesting(false)}
+                        .background(TimelineScrollInput { dx,dy,command,x in
+                            if command {clock.zoom(exp(-dy*0.012),anchor:axis.time(x))}
+                            else {clock.pan(-(abs(dx)>0.1 ? dx:dy)/max(1,axis.width)*(axis.range.upperBound-axis.range.lowerBound))}
+                        })
+                        .accessibilityElement()
+                        .accessibilityLabel("주행 위치")
+                        .accessibilityAdjustableAction { direction in
+                            clock.step(direction == .increment ? 1 : -1)
+                        }
+                }.frame(height:30).padding(.horizontal,12).padding(.bottom,7)
+            }
         }
         .background(Color(nsColor: .windowBackgroundColor))
+        #if DEBUG
+        .onAppear{LoadMetrics.signpost("transport")}
+        #endif
+        .onChange(of:expanded,initial:true){_,value in clock.tracksExpanded=value}
         .sheet(item: $editingMarker) { marker in
             TimelineMarkerEditor(clock: clock, marker: marker)
         }
@@ -126,61 +150,9 @@ struct RouteTimeline: View {
     }
 
     private var toolbar: some View {
-        HStack(spacing: 10) {
-            Button { clock.step(-1) } label: { Image(systemName: "backward.frame") }
-                .help("이전 프레임")
-            Button { clock.toggle() } label: {
-                Image(systemName: clock.playing ? "pause.fill" : "play.fill")
-            }
-            .help(clock.playing ? "일시 정지" : "재생")
-            Menu {
-                ForEach([0.25, 0.5, 1, 2, 4], id: \.self) { rate in
-                    Button { clock.playbackRate = rate } label: {
-                        if clock.playbackRate == rate {
-                            Label("\(rate.formatted(.number.precision(.fractionLength(0...2))))×", systemImage: "checkmark")
-                        } else {
-                            Text("\(rate.formatted(.number.precision(.fractionLength(0...2))))×")
-                        }
-                    }
-                }
-            } label: {
-                Text("\(clock.playbackRate.formatted(.number.precision(.fractionLength(0...2))))×")
-                    .font(.system(size: 11, weight: .semibold, design: .monospaced))
-            }
-            .menuStyle(.borderlessButton)
-            .fixedSize()
-            .help("재생 속도")
-            Button { clock.step(1) } label: { Image(systemName: "forward.frame") }
-                .help("다음 프레임")
-            Text(RouteClock.timestamp(clock.time, precise: true))
-                .font(.system(size: 12, weight: .semibold, design: .monospaced))
-                .foregroundStyle(TimelineInk.blue)
-            Divider().frame(height: 17)
-            Button { clock.mark() } label: { Label("마커", systemImage: "bookmark") }
-                .help("현재 위치에 마커 추가")
-            if !clock.markers.isEmpty {
-                Menu {
-                    ForEach(clock.markers) { marker in
-                        Button("\(marker.title) · \(RouteClock.timestamp(marker.time, precise: true))") {
-                            editingMarker = marker
-                        }
-                    }
-                } label: { Image(systemName: "list.bullet") }
-                .menuStyle(.borderlessButton)
-                .fixedSize()
-                .help("마커 편집")
-            }
-            Spacer(minLength: 4)
-            Button { clock.zoom(0.7) } label: { Image(systemName: "minus.magnifyingglass") }
-                .help("축소")
-            Button { clock.zoom(1.4) } label: { Image(systemName: "plus.magnifyingglass") }
-                .help("확대")
-            Button { clock.fit() } label: { Text("전체") }.help("전체 구간 맞춤")
-            Button { clock.fitSelection() } label: { Text("선택") }.help("분석 구간 맞춤")
-        }
-        .buttonStyle(.borderless)
-        .font(.system(size: 11, weight: .medium))
-        .padding(.horizontal, 12)
+        PlaybackControls(clock: clock, expanded: expanded) {
+            if studio { studioExpanded.toggle() } else { benchExpanded.toggle() }
+        } edit: { editingMarker = $0 }
         .frame(height: 37)
     }
 
@@ -323,13 +295,8 @@ private struct TimelineCursor: View {
                         .frame(width: 1, height: geo.size.height)
                         .offset(x: axis.x(hover))
                 }
-                if axis.range.contains(clock.time) {
-                    Rectangle().fill(TimelineInk.blue)
-                        .frame(width: 1.5, height: geo.size.height)
-                        .offset(x: axis.x(clock.time))
-                    Circle().fill(TimelineInk.blue).frame(width: 6, height: 6)
-                        .offset(x: axis.x(clock.time) - 2.5, y: 0)
-                }
+                Playhead(clock:clock,range:axis.range,style:.track)
+                    .frame(width:geo.size.width,height:geo.size.height)
             }
         }
         .allowsHitTesting(false)
@@ -457,10 +424,12 @@ private struct TrackTimelineLane: View {
         ZStack(alignment: .topLeading) {
             Color.primary.opacity(0.018)
             TimelineGrid(axis: axis)
-            if !hidden && !collapsed && !(track == .video && clock.videoIssue != nil) && !(track == .position && clock.gpsMissing) {
-                if let drive=clock.drive {
+            if !hidden && !collapsed && !(track == .video && clock.videoIssue != nil) {
+                if let drive=clock.displayData {
                     RealTrack(drive:drive,track:track,axis:axis,color:TimelineInk.color(track))
-                } else {
+                }
+                #if DEBUG
+                if clock.displayData == nil {
                 Canvas { context, size in
                     let color = TimelineInk.color(track)
                     let height = size.height
@@ -534,7 +503,8 @@ private struct TrackTimelineLane: View {
                         }
                     }
                 }
-            }
+                }
+                #endif
             }
             if !hidden && !collapsed {
                 if track == .video, let issue = clock.videoIssue {
@@ -658,5 +628,15 @@ private struct TimelineMarkerEditor: View {
         }
         .padding(20)
         .frame(width: 300)
+    }
+}
+
+private struct ProgressLine:View {
+    let clock:RouteClock
+    let axis:TimeAxis
+    var body:some View {
+        Rectangle().fill(Color.secondary.opacity(0.22))
+            .overlay {Playhead(clock:clock,range:axis.range,style:.progress)}
+            .frame(height:3)
     }
 }

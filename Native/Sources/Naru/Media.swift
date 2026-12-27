@@ -5,12 +5,15 @@ import CoreImage
 import CoreMedia
 import CoreVideo
 
-struct FrameStamp: Sendable, Equatable {
+struct FrameStamp: Sendable, Hashable {
     let source: String
     let segment: Int
     let ordinal: Int
     let t: Double
     let frameID: Int
+    var captureNS: Int64?
+    var publishedNS: Int64?
+    var endOfFrameNS: Int64?
 }
 
 enum MediaError: LocalizedError {
@@ -24,6 +27,11 @@ enum MediaError: LocalizedError {
 }
 
 func mediaSource(_ name: String) -> String? {
+    // Nearly every display tick already provides a canonical name.
+    switch name {
+    case "Road","Wide","Driver","QCamera":return name
+    default:break
+    }
     let s = name.lowercased().replacingOccurrences(of: "_", with: "").replacingOccurrences(of: "-", with: "")
     if s.contains("qcamera") || s.contains("qencode") { return "QCamera" }
     if s.contains("ecamera") || s.contains("wide") { return "Wide" }
@@ -113,12 +121,17 @@ final class MediaDecoderPool<Resource: AnyObject>: @unchecked Sendable {
 final class DriveMedia: @unchecked Sendable {
     let duration: Double
     let times: [Double]
+    let segmentRange: ClosedRange<Int>?
     private let pool: MediaDecoderPool<MediaDecoder>
     private let files: [String: [Int: SourceFile]]
     private let stateLock = NSLock()
-    private var stamps: [String: [FrameStamp]]
+    let stampCount: Int
+    private let stamps: [String: [FrameStamp]]
+    private let segmentStamps: [String: [Int: [FrameStamp]]]
     private var storedCoverage: [String: [ClosedRange<Double>]]
     private var checked: [URL: Bool] = [:]
+    private var verifiedOrdinals: [URL: Set<Int>] = [:]
+    private let partialTiming: Bool
     private var problems: [String]
     private let structurallyValid: Bool
     private var hardware: [URL: Bool] = [:]
@@ -146,8 +159,9 @@ final class DriveMedia: @unchecked Sendable {
     }
 
     init(files input: [SourceFile], frames: [FrameStamp], sharing: DriveMedia? = nil,
-         firstSegment: Int? = nil, allowEstimates: Bool = true) throws {
-        pool = sharing?.pool ?? MediaDecoderPool<MediaDecoder>(limit: 4, open: { try MediaDecoder(url: $0) }, close: { $0.close() })
+         firstSegment: Int? = nil, allowEstimates: Bool = true, partialTiming: Bool = false) throws {
+        self.partialTiming = partialTiming
+        pool = sharing?.pool ?? MediaDecoderPool<MediaDecoder>(limit: 6, open: { try MediaDecoder(url: $0) }, close: { $0.close() })
         var mapped: [String: [Int: SourceFile]] = [:]
         let videos = input.filter { ["hevc", "h265", "h264", "ts", "mp4", "mov", "m4v"].contains($0.url.pathExtension.lowercased()) }
         for file in videos {
@@ -158,7 +172,7 @@ final class DriveMedia: @unchecked Sendable {
         }
         files = mapped
         var grouped: [String: [FrameStamp]] = [:]
-        var valid = !mapped.isEmpty && !frames.isEmpty
+        var valid = !mapped.isEmpty && !frames.isEmpty && !partialTiming && frames.allSatisfy { $0.captureNS != nil }
         var messages: [String] = []
         var frameIndex: [String: [Int: [FrameStamp]]] = [:]
         for frame in frames where frame.t.isFinite && frame.t >= 0 && frame.ordinal >= 0 {
@@ -176,15 +190,24 @@ final class DriveMedia: @unchecked Sendable {
                 // Logged snapshots never open media during initialization.
                 if frames.isEmpty && allowEstimates && segment >= origin {
                     do {
-                        let decoder = try MediaDecoder(url: file.url)
-                        let native = decoder.presentationTimes
-                        let base = native.compactMap { $0 }.first ?? 0
-                        values = (0..<decoder.count).map { ordinal in
-                            let local = native[ordinal].map { $0 - base } ?? Double(ordinal) / 20
-                            return FrameStamp(source: source, segment: segment, ordinal: ordinal,
-                                t: Double(segment - origin) * 60 + max(0, local), frameID: ordinal)
+                        if partialTiming {
+                            // An untimed video can already present its first frame.
+                            // The decoder validates the ordinal before enqueueing.
+                            values = [FrameStamp(source:source,segment:segment,ordinal:0,
+                                t:Double(segment-origin)*60,frameID:0)]
+                        } else {
+                            values = try pool.withResource(for:file.url) { decoder in
+                                let count = try decoder.totalCount()
+                                let base = decoder.presentationTime(at: 0) ?? 0
+                                return (0..<count).map { ordinal in
+                                    let local = decoder.presentationTime(at: ordinal).map { $0 - base } ?? Double(ordinal) / 20
+                                    return FrameStamp(source: source, segment: segment, ordinal: ordinal,
+                                        t: Double(segment - origin) * 60 + max(0, local), frameID: ordinal)
+                                }
+                            }
                         }
-                    } catch {
+                    } catch is CancellationError {throw CancellationError()}
+                    catch {
                         messages.append("\(source) · \(segment) · \(error.localizedDescription)")
                     }
                 }
@@ -201,10 +224,23 @@ final class DriveMedia: @unchecked Sendable {
             grouped[source] = accepted.sorted { $0.t < $1.t }
         }
         stamps = grouped
+        stampCount = grouped.values.reduce(0) { $0 + $1.count }
+        segmentStamps = grouped.mapValues { Dictionary(grouping: $0, by: \.segment) }
         storedCoverage = grouped.mapValues { Self.intervals($0.map(\.t)) }
         let reference = ["Road", "Wide", "Driver", "QCamera"].compactMap { grouped[$0] }.first { !$0.isEmpty } ?? []
         times = Array(Set(reference.map(\.t))).sorted()
-        duration = max(0, grouped.values.flatMap { $0.map(\.t) }.max() ?? 0)
+        let segments=reference.map(\.segment)
+        if let a=segments.min(),let b=segments.max(){segmentRange=a...b}
+        else {segmentRange=nil}
+        // The end of a movie is exclusive. Keep the last frame when exporting
+        // untimed video, even for a single frame. No estimate enters a log mapping.
+        duration = grouped.values.compactMap { stamps -> Double? in
+            guard let last = stamps.last else {return nil}
+            guard frames.isEmpty, allowEstimates else {return last.t}
+            let previous = stamps.dropLast().last
+            let delta = previous.map { last.t - $0.t } ?? 0
+            return last.t + ((delta > 0 && delta < 1) ? delta : 1.0/20)
+        }.max() ?? 0
         structurallyValid = valid && !reference.isEmpty
         problems = messages
     }
@@ -213,28 +249,18 @@ final class DriveMedia: @unchecked Sendable {
     /// indexing the entire segment for a thumbnail.
     static func poster(_ file: SourceFile) throws -> CGImage? {
         try Task.checkCancellation()
-        let ext = file.url.pathExtension.lowercased()
-        if ["hevc", "h265", "h264"].contains(ext) {
-            let handle = try FileHandle(forReadingFrom: file.url)
-            defer { try? handle.close() }
-            if let prefix = try handle.read(upToCount: 4 * 1024 * 1024), !prefix.isEmpty,
-               let index = try? ElementaryIndex(data: prefix, codec: ext == "h264" ? .h264 : .hevc),
-               let decoder = try? ElementaryDecoder(index: index) {
-                defer { decoder.close() }
-                if let image = try? decoder.image(at: 0) { return image }
-            }
-        }
-        try Task.checkCancellation()
         let decoder = try MediaDecoder(url: file.url)
         defer { decoder.close() }
-        return decoder.count > 0 ? try decoder.image(at: 0) : nil
+        return try decoder.contains(0) ? decoder.image(at: 0) : nil
     }
 
     static func intervals(_ input: [Double]) -> [ClosedRange<Double>] {
         guard let first = input.first else { return [] }
         let deltas = zip(input, input.dropFirst()).map { $1 - $0 }.filter { $0 > 0 && $0 < 1 }.sorted()
         let cadence = deltas.isEmpty ? 0.05 : deltas[deltas.count / 2]
-        let gap = max(0.15, cadence * 2.5)
+        // At 20 Hz one missing encoded frame spans 100 ms. A fixed 150 ms
+        // threshold would incorrectly present that hole as normal coverage.
+        let gap = cadence * 1.6
         var start = first, end = first
         var result: [ClosedRange<Double>] = []
         for t in input.dropFirst() {
@@ -264,61 +290,97 @@ final class DriveMedia: @unchecked Sendable {
         return entries[index]
     }
 
-    /// Validate only the requested source and segment while its decoder is exclusively leased.
-    private func validate(_ source: String, segment: Int, file: SourceFile, decoder: MediaDecoder) {
+    /// Successors are actual encoded frames. Never infer ordinals from nominal FPS.
+    func successors(of value:FrameStamp,limit:Int) -> [FrameStamp] {
+        guard limit>0 else{return []}
+        stateLock.lock()
+        defer {stateLock.unlock()}
+        guard let all=stamps[value.source] else{return []}
+        var lo=0,hi=all.count
+        while lo<hi {
+            let mid=(lo+hi)/2
+            if all[mid].t<=value.t {lo=mid+1} else {hi=mid}
+        }
+        guard let run=storedCoverage[value.source]?.first(where:{$0.contains(value.t)}) else {return []}
+        return Array(all[lo...].prefix(limit).prefix(while:{$0.t-value.t<0.5 && $0.t<=run.upperBound}))
+    }
+
+    /// Validate the requested ordinal without scanning the remainder of the file.
+    private func validate(_ source: String, stamp: FrameStamp, file: SourceFile, decoder: MediaDecoder) throws -> Bool {
+        guard try decoder.contains(stamp.ordinal) else {
+            stateLock.lock()
+            let message = "\(source) · \(stamp.segment) · 영상 프레임 \(stamp.ordinal) 없음"
+            if !problems.contains(message) { problems.append(message) }
+            checked[file.url] = false
+            stateLock.unlock()
+            return false
+        }
+        let values = segmentStamps[source]?[stamp.segment] ?? []
+        if let first = values.first,
+           let p0 = decoder.presentationTime(at: first.ordinal),
+           let p = decoder.presentationTime(at: stamp.ordinal),
+           abs((p - p0) - (stamp.t - first.t)) > 0.025 {
+            stateLock.lock()
+            let message = "\(source) · \(stamp.segment) · 표시 시간 불일치"
+            if !problems.contains(message) { problems.append(message) }
+            checked[file.url] = false
+            stateLock.unlock()
+            return false
+        }
+        // An incomplete log intentionally contains only the frames observed so far.
+        // Probe the end only when the last logged frame is actually requested.
+        var complete = false
+        if !partialTiming, let last = values.last, last.ordinal == stamp.ordinal {
+            complete = !(try decoder.contains(last.ordinal + 1))
+            if complete, let first = values.first, let p0 = decoder.presentationTime(at: first.ordinal) {
+                complete = values.allSatisfy { value in
+                    guard let p = decoder.presentationTime(at: value.ordinal) else { return false }
+                    return abs((p - p0) - (value.t - first.t)) <= 0.025
+                }
+            }
+            stateLock.lock()
+            if complete {
+                checked[file.url] = true
+            } else {
+                checked[file.url] = false
+                let message = "\(source) · \(stamp.segment) · 로그와 영상 프레임 수 또는 표시 시간 불일치"
+                if !problems.contains(message) { problems.append(message) }
+            }
+            stateLock.unlock()
+        }
+        return true
+    }
+
+    func verified(_ source: String, at time: Double) -> Bool {
+        guard let stamp = nearestStamp(source, at: time), let key = mediaSource(source),
+              let url = files[key]?[stamp.segment]?.url else { return false }
         stateLock.lock()
         defer { stateLock.unlock() }
-        guard checked[file.url] == nil else { return }
-        let values = (stamps[source] ?? []).filter { $0.segment == segment }.sorted { $0.ordinal < $1.ordinal }
-        let native = decoder.presentationTimes
-        var usable = values.filter { $0.ordinal < decoder.count }
-        var valid = values.count == decoder.count && !values.isEmpty
-        if let first = usable.first, native.indices.contains(first.ordinal), let p0 = native[first.ordinal] {
-            if usable.contains(where: { stamp in
-                guard native.indices.contains(stamp.ordinal), let p = native[stamp.ordinal] else { return false }
-                return abs((p - p0) - (stamp.t - first.t)) > 0.025
-            }) {
-                valid = false
-                usable = []
-                problems.append("\(source) · \(segment) · 표시 시간 불일치")
-            }
-        }
-        if values.count != decoder.count {
-            problems.append("\(source) · \(segment) · 로그 \(values.count) / 영상 \(decoder.count)")
-        }
-        checked[file.url] = valid
-        let others = (stamps[source] ?? []).filter { $0.segment != segment }
-        let updated = (others + usable).sorted { $0.t < $1.t }
-        stamps[source] = updated
-        storedCoverage[source] = Self.intervals(updated.map(\.t))
+        return verifiedOrdinals[url]?.contains(stamp.ordinal) == true
     }
 
-    func verified(_ source:String, at time:Double)->Bool {
-        guard let stamp=nearestStamp(source,at:time),let key=mediaSource(source),
-              let url=files[key]?[stamp.segment]?.url else{return false}
-        stateLock.lock();defer{stateLock.unlock()}
-        return checked[url]==true
-    }
-
-    func frame(_ source: String, at time: Double) throws -> CGImage? {
+    private func decode<T>(_ source: String, at time: Double,
+                           _ body: (MediaDecoder, Int) throws -> T?) throws -> T? {
         try Task.checkCancellation()
         guard let stamp = nearestStamp(source, at: time), let key = mediaSource(source),
               let file = files[key]?[stamp.segment] else { return nil }
         do {
             return try pool.withResource(for: file.url) { decoder in
                 try Task.checkCancellation()
-                validate(key, segment: stamp.segment, file: file, decoder: decoder)
-                guard let current = nearestStamp(key, at: time), current.segment == stamp.segment,
-                      current.ordinal < decoder.count else { return nil }
+                guard try validate(key, stamp: stamp, file: file, decoder: decoder) else { return nil }
+                let result = try body(decoder, stamp.ordinal)
                 try Task.checkCancellation()
-                let image = try decoder.image(at: current.ordinal)
-                try Task.checkCancellation()
+                if result != nil {
+                    stateLock.lock()
+                    verifiedOrdinals[file.url, default: []].insert(stamp.ordinal)
+                    stateLock.unlock()
+                }
                 if let accelerated = decoder.hardwareAccelerated {
                     stateLock.lock()
                     hardware[file.url] = accelerated
                     stateLock.unlock()
                 }
-                return image
+                return result
             }
         } catch is CancellationError {
             throw CancellationError()
@@ -331,134 +393,25 @@ final class DriveMedia: @unchecked Sendable {
             throw error
         }
     }
+
+    func frame(_ source: String, at time: Double) throws -> CGImage? {
+        try decode(source, at: time) { try $0.image(at: $1) }
+    }
+
+    /// Returns the decoder's retained pixel buffer for direct display.
+    func pixelBuffer(_ source: String, at time: Double) throws -> CVPixelBuffer? {
+        try decode(source, at: time) { try $0.pixelBuffer(at: $1) }
+    }
 }
 
-private enum ElementaryCodec {
+enum ElementaryCodec {
     case hevc, h264
 }
 
-private struct MediaUnit {
+struct MediaUnit {
     var nals: [Range<Int>]
     let key: Bool
     let offset: Int
-}
-
-private struct ElementaryIndex {
-    let data: Data
-    let codec: ElementaryCodec
-    let units: [MediaUnit]
-    let parameters: [Data]
-    let pts: [Double?]
-
-    init(data: Data, codec: ElementaryCodec, anchors: [(Int, Double)] = []) throws {
-        self.data = data
-        self.codec = codec
-        var starts: [(Int, Int)] = []
-        data.withUnsafeBytes { (bytes: UnsafeRawBufferPointer) in
-            guard bytes.count >= 4 else { return }
-            guard let base=bytes.baseAddress else{return}
-            var offset=2
-            while offset<bytes.count,let one=memchr(base.advanced(by:offset),1,bytes.count-offset) {
-                let i=base.distance(to:UnsafeRawPointer(one))
-                if bytes[i-1]==0 && bytes[i-2]==0 {
-                    starts.append((i - (i>=3 && bytes[i-3]==0 ? 3 : 2),i+1))
-                }
-                offset=i+1
-            }
-        }
-        var units: [MediaUnit] = []
-        var pending: [Range<Int>] = []
-        var hasVCL = false
-        var key = false
-        var unitOffset = 0
-        var params: [Int: Data] = [:]
-        func flush() {
-            if hasVCL { units.append(MediaUnit(nals: pending, key: key, offset: unitOffset)) }
-            pending = []
-            hasVCL = false
-            key = false
-        }
-        data.withUnsafeBytes { (bytes: UnsafeRawBufferPointer) in
-            for i in starts.indices {
-                let begin = starts[i].1
-                let end = i + 1 < starts.count ? starts[i + 1].0 : bytes.count
-                guard end > begin + (codec == .hevc ? 2 : 1) else { continue }
-                let type = codec == .hevc ? Int((bytes[begin] >> 1) & 0x3f) : Int(bytes[begin] & 0x1f)
-                let vcl = codec == .hevc ? type <= 31 : (1...5).contains(type)
-                let first = vcl && (bytes[begin + (codec == .hevc ? 2 : 1)] & 0x80 != 0)
-                let parameter = codec == .hevc ? (32...34).contains(type) : (type == 7 || type == 8)
-                let prefix = codec == .hevc ? (parameter || type == 35 || type == 39) : (parameter || type == 9 || type == 6)
-                if hasVCL && ((vcl && first) || prefix) { flush() }
-                if parameter && params[type] == nil { params[type] = data.subdata(in: begin..<end) }
-                if vcl && !hasVCL { unitOffset = starts[i].0; hasVCL = true }
-                if vcl && (codec == .hevc ? (16...23).contains(type) : type == 5) { key = true }
-                pending.append(begin..<end)
-            }
-        }
-        flush()
-        let needed = codec == .hevc ? [32, 33, 34] : [7, 8]
-        guard !units.isEmpty, needed.allSatisfy({ params[$0] != nil }) else {
-            throw MediaError.invalid("영상 프레임 또는 코덱 설정이 없습니다.")
-        }
-        self.units = units
-        parameters = needed.compactMap { params[$0] }
-        var anchorIndex = 0
-        var current: Double?
-        var timestamps: [Double?] = []
-        for unit in units {
-            while anchorIndex < anchors.count && anchors[anchorIndex].0 <= unit.offset {
-                current = anchors[anchorIndex].1
-                anchorIndex += 1
-            }
-            timestamps.append(current)
-        }
-        pts = timestamps
-    }
-
-    static func transport(_ data: Data) throws -> ElementaryIndex {
-        var stream = Data()
-        var anchors: [(Int, Double)] = []
-        var videoPID: Int?
-        var lastPTS: Int64?
-        var wrap: Int64 = 0
-        try data.withUnsafeBytes { (b: UnsafeRawBufferPointer) in
-            guard b.count >= 188 else { throw MediaError.invalid("짧은 전송 스트림") }
-            var start = 0
-            while start + 376 < b.count && !(b[start] == 0x47 && b[start + 188] == 0x47 && b[start + 376] == 0x47) { start += 1 }
-            guard start + 376 < b.count else { throw MediaError.invalid("MPEG-TS 동기 바이트가 없습니다.") }
-            while start + 188 <= b.count {
-                guard b[start] == 0x47 else { throw MediaError.invalid("MPEG-TS 패킷 불연속") }
-                let pid = (Int(b[start + 1] & 0x1f) << 8) | Int(b[start + 2])
-                let payloadStart = b[start + 1] & 0x40 != 0
-                let control = (b[start + 3] >> 4) & 3
-                var p = start + 4
-                if control == 2 || control == 3 { p += 1 + Int(b[p]) }
-                if (control == 1 || control == 3) && p < start + 188 {
-                    if payloadStart && p + 9 <= start + 188 && b[p] == 0 && b[p + 1] == 0 && b[p + 2] == 1 &&
-                        (0xe0...0xef).contains(b[p + 3]) {
-                        if videoPID == nil { videoPID = pid }
-                        if videoPID == pid {
-                            if b[p + 7] & 0x80 != 0 && p + 14 <= start + 188 {
-                                let raw = (Int64(b[p + 9] & 0x0e) << 29) |
-                                    (Int64(b[p + 10]) << 22) | (Int64(b[p + 11] & 0xfe) << 14) |
-                                    (Int64(b[p + 12]) << 7) | Int64(b[p + 13] >> 1)
-                                if let lastPTS, raw < lastPTS - (1 << 32) { wrap += 1 << 33 }
-                                lastPTS = raw
-                                anchors.append((stream.count, Double(raw + wrap) / 90_000))
-                            }
-                            p += 9 + Int(b[p + 8])
-                            if p < start + 188 { stream.append(contentsOf: b[p..<(start + 188)]) }
-                        }
-                    } else if videoPID == pid && !payloadStart {
-                        stream.append(contentsOf: b[p..<(start + 188)])
-                    }
-                }
-                start += 188
-            }
-        }
-        guard videoPID != nil else { throw MediaError.invalid("비디오 PES가 없습니다.") }
-        return try ElementaryIndex(data: stream, codec: .h264, anchors: anchors)
-    }
 }
 
 /// Serialize thumbnail work so opening a large gallery cannot spawn a decoder per visible cell.
@@ -468,7 +421,7 @@ actor CatalogImages {
         try Task.checkCancellation()
         let decoder = try MediaDecoder(url:url)
         defer {decoder.close()}
-        guard decoder.count>0,let frame=try decoder.image(at:0) else {return nil}
+        guard try decoder.contains(0),let frame=try decoder.image(at:0) else {return nil}
         try Task.checkCancellation()
         let ratio=min(1,480/Double(frame.width),270/Double(frame.height))
         let w=max(1,Int(Double(frame.width)*ratio)),h=max(1,Int(Double(frame.height)*ratio))
@@ -482,24 +435,40 @@ actor CatalogImages {
 private final class MediaDecoder {
     private let elementary: ElementaryDecoder?
     private let container: ContainerDecoder?
-    var count: Int { elementary?.count ?? container?.count ?? 0 }
-    var presentationTimes: [Double?] { elementary?.presentationTimes ?? container?.presentationTimes ?? [] }
+    func totalCount() throws -> Int {
+        if let elementary { return try elementary.totalCount() }
+        return try container?.totalCount() ?? 0
+    }
+    func contains(_ ordinal: Int) throws -> Bool {
+        if let elementary { return try elementary.contains(ordinal) }
+        return try container?.ensure(ordinal) ?? false
+    }
+    func presentationTime(at ordinal: Int) -> Double? {
+        if let elementary { return elementary.presentationTime(at: ordinal) }
+        return container?.presentationTime(at: ordinal)
+    }
     var hardwareAccelerated: Bool? { elementary?.hardwareAccelerated }
     func close() { elementary?.close() }
 
     init(url: URL) throws {
         switch url.pathExtension.lowercased() {
-        case "hevc", "h265", "h264", "ts":
-            let data = try Data(contentsOf: url, options: .mappedIfSafe)
-            let ext = url.pathExtension.lowercased()
-            let index = try ext == "ts" ? ElementaryIndex.transport(data) :
-                ElementaryIndex(data: data, codec: ext == "h264" ? .h264 : .hevc)
-            elementary = try ElementaryDecoder(index: index)
+        case "hevc", "h265", "h264":
+            elementary = try ElementaryDecoder(stream: ElementaryStreamIndex(
+                url: url, codec: url.pathExtension.lowercased() == "h264" ? .h264 : .hevc))
+            container = nil
+        case "ts":
+            elementary = try ElementaryDecoder(stream: ElementaryStreamIndex(
+                url: url, codec: .h264, isTransport: true))
             container = nil
         default:
             container = try ContainerDecoder(url: url)
             elementary = nil
         }
+    }
+
+    func pixelBuffer(at ordinal: Int) throws -> CVPixelBuffer? {
+        if let elementary { return try elementary.pixelBuffer(at: ordinal) }
+        return try container?.pixelBuffer(at: ordinal)
     }
 
     func image(at ordinal: Int) throws -> CGImage? {
@@ -509,37 +478,149 @@ private final class MediaDecoder {
 }
 
 private final class ContainerDecoder {
+    private let asset: AVURLAsset
+    private let track: AVAssetTrack
+    private var pixelReader: AVAssetReader?
+    private var pixelOutput: AVAssetReaderTrackOutput?
+    private var pixelCache: [(CMTime, CVPixelBuffer)] = []
+    private var lastPixelTime = CMTime.invalid
+    private static let context = CIContext(options: [.cacheIntermediates: false])
     private let generator: AVAssetImageGenerator
-    private let timestamps: [CMTime]
-    var count: Int { timestamps.count }
-    var presentationTimes: [Double?] { timestamps.map { $0.seconds } }
+    private let reader: AVAssetReader
+    private let output: AVAssetReaderTrackOutput
+    private var timestamps: [CMTime] = []
+    private var pending: [CMTime] = []
+    private var finished = false
 
     init(url: URL) throws {
         let asset = AVURLAsset(url: url)
         guard let track = asset.tracks(withMediaType: .video).first else { throw MediaError.invalid("비디오 트랙이 없습니다.") }
-        let reader = try AVAssetReader(asset: asset)
-        let output = AVAssetReaderTrackOutput(track: track, outputSettings: nil)
+        self.asset = asset
+        self.track = track
+        reader = try AVAssetReader(asset: asset)
+        output = AVAssetReaderTrackOutput(track: track, outputSettings: nil)
         output.alwaysCopiesSampleData = false
         guard reader.canAdd(output) else { throw MediaError.invalid("비디오 트랙을 읽을 수 없습니다.") }
         reader.add(output)
         guard reader.startReading() else { throw reader.error ?? MediaError.invalid("영상 인덱스를 읽을 수 없습니다.") }
-        var times: [CMTime] = []
-        while let sample = output.copyNextSampleBuffer() {
-            let t = CMSampleBufferGetPresentationTimeStamp(sample)
-            if t.isNumeric { times.append(t) }
-        }
-        guard reader.status == .completed, !times.isEmpty else {
-            throw reader.error ?? MediaError.invalid("영상 샘플이 없습니다.")
-        }
-        timestamps = times.sorted { CMTimeCompare($0, $1) < 0 }
         generator = AVAssetImageGenerator(asset: asset)
         generator.appliesPreferredTrackTransform = true
         generator.requestedTimeToleranceBefore = .zero
         generator.requestedTimeToleranceAfter = .zero
     }
 
-    func image(at ordinal: Int) throws -> CGImage? {
+    deinit {
+        if reader.status == .reading { reader.cancelReading() }
+        pixelReader?.cancelReading()
+    }
+
+    /// Compressed samples arrive in decode order. A decode timestamp is a lower
+    /// bound for subsequent presentation timestamps, so hold reordered samples
+    /// until their position is known. Streams without DTS are sorted at EOF.
+    func ensure(_ ordinal: Int) throws -> Bool {
+        guard ordinal >= 0 else { return false }
+        while timestamps.count <= ordinal && !finished {
+            try Task.checkCancellation()
+            guard let sample = output.copyNextSampleBuffer() else {
+                guard reader.status == .completed else {
+                    throw reader.error ?? MediaError.invalid("영상 샘플을 읽을 수 없습니다.")
+                }
+                pending.sort { CMTimeCompare($0, $1) < 0 }
+                timestamps.append(contentsOf: pending)
+                pending.removeAll()
+                finished = true
+                break
+            }
+            // AVAssetReader may emit an empty format-change buffer before video.
+            guard CMSampleBufferGetNumSamples(sample) > 0 else { continue }
+            let pts = CMSampleBufferGetOutputPresentationTimeStamp(sample)
+            let dts = CMSampleBufferGetOutputDecodeTimeStamp(sample)
+            if pts.isNumeric { pending.append(pts) }
+            if dts.isNumeric {
+                pending.sort { CMTimeCompare($0, $1) < 0 }
+                let ready = pending.prefix { CMTimeCompare($0, dts) <= 0 }
+                if let last = timestamps.last, let first = ready.first, CMTimeCompare(first, last) < 0 {
+                    throw MediaError.invalid("영상 표시 시간이 역순입니다.")
+                }
+                timestamps.append(contentsOf: ready)
+                pending.removeFirst(ready.count)
+            }
+            // Avoid unbounded timestamp accumulation for streams with no DTS.
+            if pending.count > 1_000_000 { throw MediaError.invalid("영상 시간 인덱스 제한 초과") }
+        }
+        return timestamps.indices.contains(ordinal)
+    }
+
+    func totalCount() throws -> Int {
+        while !finished { _ = try ensure(timestamps.count) }
+        return timestamps.count
+    }
+
+    func presentationTime(at ordinal: Int) -> Double? {
         guard timestamps.indices.contains(ordinal) else { return nil }
+        return timestamps[ordinal].seconds
+    }
+
+    private func restartPixels(at time: CMTime) throws {
+        pixelReader?.cancelReading()
+        pixelReader = nil
+        pixelOutput = nil
+        let reader = try AVAssetReader(asset: asset)
+        reader.timeRange = CMTimeRange(start: time, duration: .positiveInfinity)
+        let settings: [String: Any] = [
+            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+            kCVPixelBufferIOSurfacePropertiesKey as String: [:]
+        ]
+        let output = AVAssetReaderTrackOutput(track: track, outputSettings: settings)
+        guard reader.canAdd(output) else { throw MediaError.invalid("영상 픽셀 트랙을 읽을 수 없습니다.") }
+        reader.add(output)
+        guard reader.startReading() else { throw reader.error ?? MediaError.invalid("영상 디코딩을 시작할 수 없습니다.") }
+        pixelReader = reader
+        pixelOutput = output
+        lastPixelTime = .invalid
+    }
+
+    func pixelBuffer(at ordinal: Int) throws -> CVPixelBuffer? {
+        guard try ensure(ordinal) else { return nil }
+        let time = timestamps[ordinal]
+        if let cached = pixelCache.first(where: { CMTimeCompare($0.0, time) == 0 }) { return cached.1 }
+        // A display transform requires the image generator's orientation handling.
+        if !track.preferredTransform.isIdentity { return try renderedPixel(at: ordinal) }
+        if pixelReader == nil || !lastPixelTime.isNumeric ||
+            CMTimeCompare(time, lastPixelTime) < 0 || CMTimeSubtract(time, lastPixelTime).seconds > 1 {
+            try restartPixels(at: time)
+        }
+        while let output = pixelOutput {
+            try Task.checkCancellation()
+            guard let sample = output.copyNextSampleBuffer() else { break }
+            guard CMSampleBufferGetNumSamples(sample) > 0,
+                  let pixel = CMSampleBufferGetImageBuffer(sample) else { continue }
+            let pts = CMSampleBufferGetOutputPresentationTimeStamp(sample)
+            guard pts.isNumeric else { continue }
+            lastPixelTime = pts
+            pixelCache.append((pts, pixel))
+            if pixelCache.count > 8 { pixelCache.removeFirst() }
+            let comparison = CMTimeCompare(pts, time)
+            if comparison == 0 { return pixel }
+            if comparison > 0 { break }
+        }
+        // Some assets cannot start a reader at an arbitrary presentation time.
+        return try renderedPixel(at: ordinal)
+    }
+
+    private func renderedPixel(at ordinal: Int) throws -> CVPixelBuffer? {
+        guard let image = try image(at: ordinal) else { return nil }
+        var pixel: CVPixelBuffer?
+        let attrs: [String: Any] = [kCVPixelBufferIOSurfacePropertiesKey as String: [:]]
+        let status = CVPixelBufferCreate(kCFAllocatorDefault, image.width, image.height,
+            kCVPixelFormatType_32BGRA, attrs as CFDictionary, &pixel)
+        guard status == kCVReturnSuccess, let pixel else { throw MediaError.decode(status) }
+        Self.context.render(CIImage(cgImage: image), to: pixel)
+        return pixel
+    }
+
+    func image(at ordinal: Int) throws -> CGImage? {
+        guard try ensure(ordinal) else { return nil }
         var actual = CMTime.invalid
         let image = try generator.copyCGImage(at: timestamps[ordinal], actualTime: &actual)
         guard abs(CMTimeSubtract(actual, timestamps[ordinal]).seconds) < 0.001 else {
@@ -550,26 +631,25 @@ private final class ContainerDecoder {
 }
 
 private final class ElementaryDecoder {
-    private let index: ElementaryIndex
+    private let stream: ElementaryStreamIndex
     private let format: CMVideoFormatDescription
     private var session: VTDecompressionSession?
     private let cacheLock = NSLock()
     private var buffers: [Int: CVPixelBuffer] = [:]
     private var next = 0
     private static let context = CIContext(options: [.cacheIntermediates: false])
-    var count: Int { index.units.count }
-    var presentationTimes: [Double?] { index.pts }
     private(set) var hardwareAccelerated: Bool?
 
-    init(index: ElementaryIndex) throws {
-        self.index = index
-        let params = index.parameters.map { $0 as NSData }
+    init(stream: ElementaryStreamIndex) throws {
+        self.stream = stream
+        let codec = stream.codec
+        let params = stream.parameters.map { $0 as NSData }
         let pointers = params.map { $0.bytes.assumingMemoryBound(to: UInt8.self) }
         let sizes = params.map(\.length)
         var result: CMFormatDescription?
         let status: OSStatus = pointers.withUnsafeBufferPointer { p in
             sizes.withUnsafeBufferPointer { s in
-                if index.codec == .hevc {
+                if codec == .hevc {
                     return CMVideoFormatDescriptionCreateFromHEVCParameterSets(
                         allocator: kCFAllocatorDefault, parameterSetCount: p.count,
                         parameterSetPointers: p.baseAddress!, parameterSetSizes: s.baseAddress!,
@@ -585,12 +665,15 @@ private final class ElementaryDecoder {
         format = result
     }
 
+    func contains(_ ordinal: Int) throws -> Bool { try stream.ensure(ordinal) }
+    func totalCount() throws -> Int { try stream.allCount() }
+    func presentationTime(at ordinal: Int) -> Double? { stream.presentationTime(at: ordinal) }
+    private func unit(_ ordinal: Int) -> MediaUnit { stream.unit(ordinal) }
+
     deinit { invalidateSession() }
 
     private func invalidateSession() {
         if let session {
-            // The callback uses an unretained decoder reference. Drain pending work before
-            // invalidating the session or allowing this decoder to be released.
             VTDecompressionSessionWaitForAsynchronousFrames(session)
             VTDecompressionSessionInvalidate(session)
         }
@@ -602,22 +685,31 @@ private final class ElementaryDecoder {
             decompressionOutputCallback: { ref, frameRef, status, _, image, _, _ in
                 guard status == noErr, let ref, let frameRef, let image else { return }
                 let decoder = Unmanaged<ElementaryDecoder>.fromOpaque(ref).takeUnretainedValue()
-                let ordinal = Int(bitPattern: frameRef) - 1
-                decoder.store(image, at: ordinal)
+                decoder.store(image, at: Int(bitPattern: frameRef) - 1)
             }, decompressionOutputRefCon: Unmanaged.passUnretained(self).toOpaque())
         let attributes: [String: Any] = [
-            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
+            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
             kCVPixelBufferIOSurfacePropertiesKey as String: [:]
         ]
-        let status = VTDecompressionSessionCreate(
+        var status = VTDecompressionSessionCreate(
             allocator: kCFAllocatorDefault, formatDescription: format,
             decoderSpecification: nil, imageBufferAttributes: attributes as CFDictionary,
             outputCallback: &callback, decompressionSessionOut: &session)
+        if status != noErr {
+            let software = [kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder as String: false] as CFDictionary
+            status = VTDecompressionSessionCreate(
+                allocator: kCFAllocatorDefault, formatDescription: format,
+                decoderSpecification: software, imageBufferAttributes: attributes as CFDictionary,
+                outputCallback: &callback, decompressionSessionOut: &session)
+        }
         guard status == noErr else { throw MediaError.decode(status) }
         if let session {
             var value: CFTypeRef?
-            if VTSessionCopyProperty(session, key: kVTDecompressionPropertyKey_UsingHardwareAcceleratedVideoDecoder,
-                                     allocator: kCFAllocatorDefault, valueOut: &value) == noErr {
+            let status = withUnsafeMutablePointer(to: &value) { pointer in
+                VTSessionCopyProperty(session, key: kVTDecompressionPropertyKey_UsingHardwareAcceleratedVideoDecoder,
+                                      allocator: kCFAllocatorDefault, valueOut: UnsafeMutableRawPointer(pointer))
+            }
+            if status == noErr {
                 hardwareAccelerated = (value as? NSNumber)?.boolValue
             }
         }
@@ -635,7 +727,7 @@ private final class ElementaryDecoder {
         cacheLock.lock()
         defer { cacheLock.unlock() }
         buffers[ordinal] = image
-        if buffers.count > 32, let oldest = buffers.keys.min() { buffers.removeValue(forKey: oldest) }
+        if buffers.count > 12, let oldest = buffers.keys.min() { buffers.removeValue(forKey: oldest) }
     }
 
     private func buffer(at ordinal: Int) -> CVPixelBuffer? {
@@ -645,13 +737,16 @@ private final class ElementaryDecoder {
     }
 
     private func restart(at ordinal: Int) throws {
-        invalidateSession()
-        cacheLock.lock()
-        buffers.removeAll()
-        cacheLock.unlock()
         var key = ordinal
-        while key > 0 && !index.units[key].key { key -= 1 }
-        guard index.units[key].key else { throw MediaError.invalid("키프레임이 없습니다.") }
+        while key > 0 && !unit(key).key {
+            if key % 256 == 0 { try Task.checkCancellation() }
+            key -= 1
+        }
+        guard unit(key).key else { throw MediaError.invalid("키프레임이 없습니다.") }
+        // A forward seek within the same group of pictures can continue
+        // decoding from the last submission. Restarting would repeat the GOP.
+        if session != nil, ordinal >= next, key <= next { return }
+        close()
         next = key
         try createSession()
     }
@@ -659,11 +754,11 @@ private final class ElementaryDecoder {
     private func submit(_ ordinal: Int) throws {
         guard let session else { throw MediaError.invalid("디코더가 없습니다.") }
         var bytes = Data()
-        for nal in index.units[ordinal].nals {
+        for nal in unit(ordinal).nals {
             guard nal.count <= Int(UInt32.max) else { throw MediaError.invalid("잘못된 NAL 크기") }
             var length = UInt32(nal.count).bigEndian
             withUnsafeBytes(of: &length) { bytes.append(contentsOf: $0) }
-            bytes.append(index.data.subdata(in: nal))
+            bytes.append(try stream.read(nal))
         }
         var block: CMBlockBuffer?
         var status = CMBlockBufferCreateWithMemoryBlock(
@@ -685,31 +780,49 @@ private final class ElementaryDecoder {
             sampleTimingArray: &timing, sampleSizeEntryCount: 1, sampleSizeArray: &size,
             sampleBufferOut: &sample)
         guard status == noErr, let sample else { throw MediaError.decode(status) }
-        let ref = UnsafeMutableRawPointer(bitPattern: ordinal + 1)
         status = VTDecompressionSessionDecodeFrame(session, sampleBuffer: sample,
-            flags: [], frameRefcon: ref, infoFlagsOut: nil)
+            flags: [], frameRefcon: UnsafeMutableRawPointer(bitPattern: ordinal + 1), infoFlagsOut: nil)
         guard status == noErr else { throw MediaError.decode(status) }
-        let wait = VTDecompressionSessionWaitForAsynchronousFrames(session)
-        guard wait == noErr else { throw MediaError.decode(wait) }
     }
 
-    func image(at ordinal: Int) throws -> CGImage? {
-        guard index.units.indices.contains(ordinal) else { return nil }
-        if buffer(at: ordinal) == nil {
+    func pixelBuffer(at ordinal: Int) throws -> CVPixelBuffer? {
+        guard try contains(ordinal) else { return nil }
+        if let cached = buffer(at: ordinal) { return cached }
+        do {
             if ordinal < next || ordinal > next + 45 || session == nil { try restart(at: ordinal) }
-            while next < count && buffer(at: ordinal) == nil {
+            while try contains(next), buffer(at: ordinal) == nil {
                 try Task.checkCancellation()
                 try submit(next)
                 next += 1
+                // A reordered picture may need later input. Bound lookahead for malformed streams.
+                if next > ordinal + 16 { break }
             }
             if buffer(at: ordinal) == nil, let session {
-                VTDecompressionSessionFinishDelayedFrames(session)
-                VTDecompressionSessionWaitForAsynchronousFrames(session)
+                let finish = VTDecompressionSessionFinishDelayedFrames(session)
+                guard finish == noErr else { throw MediaError.decode(finish) }
+                let wait = VTDecompressionSessionWaitForAsynchronousFrames(session)
+                guard wait == noErr else { throw MediaError.decode(wait) }
             }
+            guard let image = buffer(at: ordinal) else {
+                throw MediaError.invalid("요청한 프레임이 디코딩되지 않았습니다.")
+            }
+            return image
+        } catch is CancellationError {
+            // Cancellation is checked between complete submissions. Keep the
+            // decoder reference pictures and the bounded frame cache for reuse.
+            throw CancellationError()
+        } catch {
+            close()
+            throw error
         }
-        guard let pixel = buffer(at: ordinal) else { throw MediaError.invalid("요청한 프레임이 디코딩되지 않았습니다.") }
+    }
+
+    func image(at ordinal: Int) throws -> CGImage? {
+        guard let pixel = try pixelBuffer(at: ordinal) else { return nil }
         let ci = CIImage(cvPixelBuffer: pixel)
-        guard let image = Self.context.createCGImage(ci, from: ci.extent) else { throw MediaError.invalid("이미지 변환 실패") }
+        guard let image = Self.context.createCGImage(ci, from: ci.extent) else {
+            throw MediaError.invalid("이미지 변환 실패")
+        }
         return image
     }
 }

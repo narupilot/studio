@@ -6,7 +6,6 @@ struct RealTrack:View {
     let axis:TimeAxis
     let color:Color
     var body:some View {
-        let _=drive.revision
         let curve=track == .speed || track == .motion
         let data=curve ? drive.series(track == .speed ? "carState.vEgo":"carState.aEgo",in:axis.range,pixels:Int(max(1,axis.width))) : []
         Canvas {ctx,size in
@@ -16,13 +15,13 @@ struct RealTrack:View {
                 for p in data {
                     let y=(p.value-low)/max(0.001,high-low)
                     let point=CGPoint(x:axis.x(p.t),y:3+(1-y)*(size.height-6))
-                    if p.t-prev>max(0.5,(axis.range.upperBound-axis.range.lowerBound)/max(axis.width,1)*2){line.move(to:point)}
+                    if p.startsRun || p.t-prev>max(0.5,(axis.range.upperBound-axis.range.lowerBound)/max(axis.width,1)*2){line.move(to:point)}
                     else {line.addLine(to:point)}
                     prev=p.t
                 }
                 ctx.stroke(line,with:.color(color),lineWidth:1.4)
             } else if track == .video {
-                let streams=drive.media.coverage.sorted{$0.key<$1.key}
+                let streams=(drive.overviewCoverage ?? drive.media.coverage).sorted{$0.key<$1.key}
                 let h=size.height/CGFloat(max(1,streams.count))
                 for (i,source) in streams.enumerated(){
                     for r in source.value where r.overlaps(axis.range){
@@ -40,50 +39,335 @@ struct RealTrack:View {
         }.accessibilityLabel(track.title)
     }
 }
-@MainActor @Observable final class CameraPump {
-    var frame:CGImage?
-    var status="영상 준비 중"
-    private var worker:Task<CGImage?,Error>?
-    private var queued:(Double,DriveData)?
-    private var generation=0
-    private var pendingTime=0.0
-    func stop(){
-        generation &+= 1
-        worker?.cancel();worker=nil;queued=nil
-    }
-    func seek(_ t:Double,source:String,drive:DriveData,playing:Bool){
-        if playing, worker != nil,abs(t-pendingTime)<0.3,drive.readyTimes {
-            queued=(t,drive);return
-        }
-        stop()
-        let token=generation
-        let preview = !drive.readyTimes
-        if !playing && (t != pendingTime || preview) {frame=nil}
-        pendingTime=t
-        status="영상 준비 중"
-        if preview && t != 0 {return}
-        let work=Task.detached(priority:.userInitiated){ () throws ->CGImage? in
-            if preview {
-                guard let first=drive.plan.files.first(where:{mediaSource($0.name)==mediaSource(source)}) else{return nil}
-                return try DriveMedia.poster(first)
-            }
-            return try drive.media.frame(source,at:t)
-        }
-        worker=work
-        Task {
-            let result=await work.result
-            guard generation==token else{return}
-            worker=nil
-            switch result {
-            case .success(let image):
-                frame=image
-                status=image==nil ? "영상 없음 · "+source : preview ? "첫 프레임 · 동기화 대기" : drive.hasLogs && drive.metadata["captureFallback"]==nil && drive.media.verified(source,at:t) ? "" : "미동기화"
-            case .failure(let error):frame=nil;status=error.localizedDescription
-            }
-            if let (time,data)=queued {seek(time,source:source,drive:data,playing:true)}
-        }
+
+import AVFoundation
+
+// A display layer consumes the decoder's IOSurface directly. No per-frame CGImage,
+// SwiftUI Image or view identity change is involved in Workbench playback.
+private struct Presentation: @unchecked Sendable {
+    let buffer: CMSampleBuffer
+    let size: CGSize
+    init(_ pixel: CVPixelBuffer, at time: Double, timed:Bool) throws {
+        var format: CMVideoFormatDescription?
+        var status=CMVideoFormatDescriptionCreateForImageBuffer(allocator:kCFAllocatorDefault,
+            imageBuffer:pixel,formatDescriptionOut:&format)
+        guard status==noErr, let format else {throw MediaError.decode(status)}
+        var sample:CMSampleBuffer?
+        var timing=CMSampleTimingInfo(duration:.invalid,presentationTimeStamp:CMTime(seconds:time,
+            preferredTimescale:1_000_000_000),decodeTimeStamp:.invalid)
+        status=CMSampleBufferCreateReadyWithImageBuffer(allocator:kCFAllocatorDefault,imageBuffer:pixel,
+            formatDescription:format,sampleTiming:&timing,sampleBufferOut:&sample)
+        guard status==noErr, let sample else {throw MediaError.decode(status)}
+        if !timed { sample.sampleAttachments[0][.displayImmediately]=true }
+        buffer=sample
+        size=CGSize(width:CVPixelBufferGetWidth(pixel),height:CVPixelBufferGetHeight(pixel))
     }
 }
+
+@MainActor @Observable private final class CameraState {
+    var message="영상 준비 중"
+    func show(_ text:String) { if message != text {message=text} }
+}
+
+@MainActor private final class CameraSurface:NSView {
+    private let video=AVSampleBufferDisplayLayer()
+    private let subscription=UUID()
+    private let source:String
+    private weak var clock:RouteClock?
+    private let state:CameraState
+    private var sizeBinding:Binding<CGSize>
+    private var drive:DriveData?
+    private var displayed:FrameStamp?
+    private var hasImage=false
+    private var requested:FrameStamp?
+    private var worker:Task<Presentation?,Error>?
+    private var generation=0
+    private var queued=false
+    private var ready=[FrameStamp:Presentation]()
+    // Only these predicted frames have been handed to AVFoundation. Every
+    // discontinuity invalidates them together with the pending decode work.
+    private var scheduled=Set<FrameStamp>()
+    private var epoch:UInt64=0
+    private var prediction:Task<Void,Never>?
+    private var predicting:FrameStamp?
+    private var feedback:Task<Void,Never>?
+    #if DEBUG
+    @objc private func displayReady() {
+        if video.isReadyForDisplay {LoadMetrics.frame()}
+    }
+    #endif
+
+    init(source:String,clock:RouteClock,state:CameraState,size:Binding<CGSize>) {
+        self.source=source; self.clock=clock; self.state=state; sizeBinding=size
+        super.init(frame:.zero)
+        #if DEBUG
+        LoadMetrics.signpost("surface")
+        LoadMetrics.register(video.sampleBufferRenderer,key:source)
+        #endif
+        wantsLayer=true
+        epoch=clock.discontinuity
+        video.controlTimebase=clock.mediaTimebase
+        video.videoGravity = .resizeAspect
+        video.backgroundColor=CGColor(gray:0,alpha:1)
+        layer?.addSublayer(video)
+        setAccessibilityElement(true)
+        setAccessibilityLabel(source+" 카메라")
+        setAccessibilityRole(.image)
+        clock.subscribeToMedia(subscription){ [weak self] t in self?.update(t) }
+        #if DEBUG
+        if CommandLine.arguments.contains("--measure-open") {
+            NotificationCenter.default.addObserver(self,selector:#selector(displayReady),
+                name:.AVSampleBufferDisplayLayerReadyForDisplayDidChange,object:video)
+        }
+        #endif
+    }
+    required init?(coder:NSCoder) {nil}
+
+    override func layout() {
+        super.layout()
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        video.frame=bounds
+        CATransaction.commit()
+    }
+
+    func bind(_ data:DriveData) {
+        // The initial binding attaches this surface to a single route. Subsequent
+        // windows arrive from the playhead, including while playback is paused.
+        guard drive == nil else { return }
+        drive=data
+        // Do not publish observed state during a representable update.
+        Task { @MainActor [weak self] in
+            guard let self,let clock=self.clock else{return}
+            self.update(clock.time)
+        }
+    }
+
+    func stop() {
+        clock?.unsubscribe(subscription)
+        clock=nil; drive=nil
+        cancel()
+        clearPrediction()
+        video.sampleBufferRenderer.flush()
+    }
+    private func cancel() {
+        generation &+= 1
+        worker?.cancel(); worker=nil
+        feedback?.cancel(); feedback=nil
+        requested=nil; queued=false
+    }
+    private func supersede() {
+        // Cancellation can take a decoder call to finish. Keep the handle and
+        // coalesce all subsequent input until its completion releases the slot.
+        worker?.cancel()
+        feedback?.cancel()
+        feedback = nil
+        queued = false
+    }
+    private func clear(_ message:String) {
+        if worker != nil {supersede()}
+        if !ready.isEmpty || prediction != nil {clearPrediction()}
+        if hasImage {
+            video.sampleBufferRenderer.flush(removingDisplayedImage:true,completionHandler:nil)
+            hasImage=false
+            displayed=nil
+        }
+        state.show(message)
+    }
+    private func update(_ time:Double) {
+        guard let clock, let drive = clock.drive, self.drive?.plan === drive.plan else { return }
+        self.drive = drive
+        var media = drive.media
+        // During cross-file scrubbing the visible graph may already have
+        // encountered the precise capture mapping. Never use that shortcut
+        // over an explicit gap, a failed window, or fallback timestamps.
+        if !clock.playing, drive.hasLogs, drive.readyTimes, !drive.partial,
+           clock.panelError == nil, drive.gap?.contains(time) != true,
+           !drive.slices.contains(where: { $0.start <= time && time <= $0.end }),
+           let visited = drive.plan.cameraWindows.lookup(time),
+           visited.nearestStamp(source, at: time)?.captureNS != nil {
+            media = visited
+        }
+        if epoch != clock.discontinuity {
+            epoch = clock.discontinuity
+            supersede()
+            let hadQueue = !scheduled.isEmpty
+            let samePausedPixel = !clock.playing && !hadQueue && displayed != nil
+                && media.nearestStamp(source, at: time) == displayed
+            clearPrediction()
+            // A paused scrub within the same camera frame changes the clock,
+            // not the pixel. Flush exactly once when the timestamp can regress.
+            if !samePausedPixel {
+                if !hadQueue { video.sampleBufferRenderer.flush() }
+                displayed = nil
+            }
+        }
+        guard drive.readyTimes else {return}
+        guard let stamp=media.nearestStamp(source,at:time) else {
+            if drive.partial || (drive.hasLogs && drive.gap?.contains(time) != true && !drive.slices.contains(where:{$0.start<=time && $0.end>=time})) {
+                clear(clock.panelError ?? "영상 준비 중")
+            } else { clear(source+" · 이 시점의 영상 없음") }
+            return
+        }
+        if stamp==displayed {
+            if worker != nil {supersede()}
+            state.show(stamp.captureNS == nil ? "촬영 시각 미확인" : "")
+            if clock.playing {
+                if ready.count>scheduled.count {submitReady()}
+                predict(after:stamp,in:drive)
+            }
+            return
+        }
+        if let frame=ready.removeValue(forKey:stamp) {
+            if worker != nil {supersede()}
+            show(frame,stamp:stamp,drive:drive)
+            return
+        }
+        if let displayed,stamp.t<displayed.t || stamp.t-displayed.t>0.35 {clearPrediction()}
+        if stamp==requested {queued=worker?.isCancelled==true;return}
+        if let requested,worker?.isCancelled == false,clock.playing,stamp.t>=requested.t,stamp.t-requested.t<0.25 {
+            queued=true; return
+        }
+        // At most one interactive decode runs per surface, even during a
+        // high-frequency scrub. The next work item reads the current playhead.
+        if worker != nil {
+            supersede()
+            queued=true
+            return
+        }
+        cancel()
+        let token=generation
+        requested=stamp
+        if hasImage && !clock.playing {
+            feedback=Task { [weak self] in
+                do {try await Task.sleep(for:.milliseconds(90))} catch {return}
+                guard let self,self.generation==token else{return}
+                self.state.show("탐색 중")
+            }
+        }
+        let key=source, timed=clock.mediaTimebase != nil, decoder=media
+        let work=Task.detached(priority:.userInitiated) { () throws -> Presentation? in
+            guard let buffer=try decoder.pixelBuffer(key,at:stamp.t) else{return nil}
+            try Task.checkCancellation()
+            return try Presentation(buffer,at:min(time,stamp.t),timed:timed)
+        }
+        worker=work
+        Task { [weak self] in
+            let result=await work.result
+            guard let self,self.generation==token,let clock=self.clock,clock.drive?.plan === drive.plan else{return}
+            self.worker=nil; self.requested=nil; self.feedback?.cancel(); self.feedback=nil
+            if !work.isCancelled {
+                switch result {
+                case .success(.some(let frame)):self.show(frame,stamp:stamp,drive:drive)
+                case .success(.none):self.clear(key+" · 프레임 없음")
+                case .failure(let error):self.clear(error.localizedDescription)
+                }
+            }
+            if self.queued {self.queued=false;self.update(clock.time)}
+        }
+    }
+
+    private func show(_ frame:Presentation,stamp:FrameStamp,drive:DriveData) {
+        guard let clock else{return}
+        let renderer=video.sampleBufferRenderer
+        if renderer.requiresFlushToResumeDecoding || renderer.status == .failed {
+            renderer.flush()
+            scheduled.removeAll()
+        }
+        let wasScheduled=scheduled.contains(stamp)
+        scheduled=scheduled.filter {$0.t > stamp.t}
+        if !wasScheduled {
+            renderer.enqueue(frame.buffer)
+            #if DEBUG
+            LoadMetrics.submit(source,stamp:stamp,now:clock.time)
+            #endif
+        }
+        displayed=stamp
+        hasImage=true
+        if sizeBinding.wrappedValue != frame.size {sizeBinding.wrappedValue=frame.size}
+        state.show(stamp.captureNS == nil ? "촬영 시각 미확인" : "")
+        #if DEBUG
+        LoadMetrics.delivered(source,stamp:stamp,now:clock.time)
+        #endif
+        if clock.playing {predict(after:stamp,in:drive)}
+    }
+
+    private func clearPrediction() {
+        prediction?.cancel(); prediction=nil; predicting=nil
+        ready.removeAll(keepingCapacity:true)
+        if !scheduled.isEmpty {
+            video.sampleBufferRenderer.flush()
+            scheduled.removeAll(keepingCapacity:true)
+        }
+    }
+    private func predict(after stamp:FrameStamp,in data:DriveData) {
+        guard prediction==nil,predicting != stamp else{return}
+        let next=data.media.successors(of:stamp,limit:4)
+        ready=ready.filter {next.contains($0.key)}
+        let missing=next.enumerated().compactMap { index, frame -> (FrameStamp,Double)? in
+            guard ready[frame]==nil else{return nil}
+            // Same nearest-capture boundary as inspection and offline rendering.
+            let previous=index>0 ? next[index-1].t:stamp.t
+            return (frame,previous+(frame.t-previous)/2)
+        }
+        predicting=stamp
+        guard !missing.isEmpty else{return}
+        let media=data.media, key=source, timed=clock?.mediaTimebase != nil
+        prediction=Task.detached(priority:.userInitiated) { [weak self] in
+            for (frame,deadline) in missing {
+                guard !Task.isCancelled else{return}
+                do {
+                    guard let pix=try media.pixelBuffer(key,at:frame.t) else{break}
+                    let sample=try Presentation(pix,at:deadline,timed:timed)
+                    guard !Task.isCancelled else{return}
+                    await self?.store(sample,for:frame,from:stamp)
+                } catch {break}
+            }
+            await self?.finishPrediction(stamp)
+        }
+    }
+    private func store(_ image:Presentation,for stamp:FrameStamp,from start:FrameStamp) {
+        guard !Task.isCancelled,predicting==start,let current=displayed,
+              stamp.t>current.t,stamp.t-current.t<0.5,ready.count<4 else{return}
+        ready[stamp]=image
+        submitReady()
+    }
+    private func submitReady() {
+        // A renderer can briefly apply backpressure after a seek or a flush.
+        // Retry the ordered prefix on subsequent ticks. Never strand an earlier
+        // ready frame or submit later frames in front of it.
+        let renderer=video.sampleBufferRenderer
+        guard let clock,clock.playing,clock.mediaTimebase != nil,clock.discontinuity==epoch,
+              !renderer.requiresFlushToResumeDecoding else{return}
+        for stamp in ready.keys.sorted(by:{$0.t<$1.t}) where !scheduled.contains(stamp) {
+            guard renderer.isReadyForMoreMediaData,let frame=ready[stamp] else{break}
+            renderer.enqueue(frame.buffer)
+            scheduled.insert(stamp)
+            #if DEBUG
+            LoadMetrics.submit(source,stamp:stamp,now:clock.time)
+            #endif
+        }
+    }
+    private func finishPrediction(_ start:FrameStamp) {
+        guard !Task.isCancelled,predicting==start else{return}
+        prediction=nil
+        if let now=displayed,now != start,let drive,clock?.playing==true {predict(after:now,in:drive)}
+    }
+}
+
+private struct DirectVideo:NSViewRepresentable {
+    let clock:RouteClock
+    let drive:DriveData
+    let source:String
+    let state:CameraState
+    @Binding var nativeSize:CGSize
+    func makeNSView(context:Context)->CameraSurface {
+        CameraSurface(source:source,clock:clock,state:state,size:$nativeSize)
+    }
+    func updateNSView(_ view:CameraSurface,context:Context) {view.bind(drive)}
+    static func dismantleNSView(_ view:CameraSurface,coordinator:()) {view.stop()}
+}
+
 struct PlaybackCamera:View {
     let clock:RouteClock
     let source:String
@@ -101,31 +385,21 @@ struct PlaybackCamera:View {
         }
     }
 }
+
 private struct LiveCamera:View {
     let clock:RouteClock
     let source:String
     let drive:DriveData
     @Binding var nativeSize:CGSize
-    @State private var pump=CameraPump()
+    @State private var state=CameraState()
     var body:some View {
-        ZStack {
-            Color.black
-            if let frame=pump.frame {
-                Image(decorative:frame,scale:1).resizable().scaledToFit()
-                    .onChange(of:CGSize(width:frame.width,height:frame.height),initial:true){_,size in nativeSize=size}
-                    #if DEBUG
-                    .onAppear {LoadMetrics.frame()}
-                    #endif
-                    .accessibilityElement().accessibilityLabel(source+" 카메라")
+        DirectVideo(clock:clock,drive:drive,source:source,state:state,nativeSize:$nativeSize)
+            .background(.black)
+            .overlay {
+                if !state.message.isEmpty {
+                    Text(clock.panelError ?? state.message).font(.callout)
+                        .foregroundStyle(.white).padding(6).background(.black.opacity(0.8))
+                }
             }
-            if !pump.status.isEmpty {
-                Text(!drive.readyTimes ? clock.panelError ?? pump.status : pump.status)
-                    .foregroundStyle(.white).padding(4).background(.black.opacity(0.75))
-                    .frame(maxHeight:.infinity,alignment:pump.frame == nil ? .center:.bottom)
-            }
-        }.onChange(of:clock.time,initial:true){_,t in pump.seek(t,source:source,drive:drive,playing:clock.playing)}
-        .onChange(of:ObjectIdentifier(drive.media)){_,_ in
-            pump.seek(clock.time,source:source,drive:drive,playing:clock.playing)
-        }.onDisappear {pump.stop()}
     }
 }

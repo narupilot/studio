@@ -63,13 +63,25 @@ struct StudioCommands:Commands {
                 Button("다른 이름으로 저장…"){s?.save(asFile:true)}.keyboardShortcut("s",modifiers:[.command,.shift])
             }.disabled(s?.space == .library || s?.opened.isEmpty != false)
         }
-        SidebarCommands()
+        CommandGroup(after:.textEditing) {
+            Button("검색") {
+                if !WorkspaceSearch.focus(in:NSApp.keyWindow?.contentView),let s,s.space == .bench {
+                    s.side[.bench] = .all
+                    if s.compact {s.inspector=false}
+                    DispatchQueue.main.async { _=WorkspaceSearch.focus(in:NSApp.keyWindow?.contentView) }
+                }
+            }.keyboardShortcut("f").disabled(s==nil || s?.space == .studio || (s?.space == .bench && s?.opened.isEmpty == true))
+        }
+        CommandGroup(after:.sidebar) {
+            Button("사이드바 전환"){s?.toggleSidebar()}.keyboardShortcut("s",modifiers:[.control,.command])
+        }
         CommandMenu("작업공간") {
             ForEach(Array(Space.allCases.enumerated()),id:\.offset){ i,space in
                 Button(space.rawValue){s?.space=space}.keyboardShortcut(KeyEquivalent(Character(String(i+1))))
             }
             Divider()
             Button("속성 패널 전환"){s?.inspector.toggle()}.keyboardShortcut("i",modifiers:[.command,.option])
+            Button("DBC 불러오기…"){s?.selectDBC()}.disabled(s?.space != .bench || s?.opened.isEmpty != false)
             Button("패널 최대화 / 복원"){s?.bench.maximize()}.keyboardShortcut(.return).disabled(s?.space != .bench || s?.opened.isEmpty != false)
             Button("전체 화면 미리보기"){s?.preview(full:true)}.disabled(s?.space != .studio || s?.opened.isEmpty != false)
         }
@@ -78,22 +90,15 @@ struct StudioCommands:Commands {
 struct Shell:View {
     @State var s:Session
     init(catalog:CatalogModel){_s=State(initialValue:Session(catalog:catalog))}
-    private var narrow:Bool { s.compact }
     @Environment(Jobs.self) var jobs
     var body:some View {
-        Group {
-            if s.clean {
-                StudioCanvas(model:s.studio,clock:s.clock)
-                    .ignoresSafeArea().toolbarVisibility(.hidden,for:.windowToolbar)
-                    .onTapGesture(count:2){s.preview()}
-            } else { chrome }
-        }
+        chrome
         .frame(minWidth:800,minHeight:520)
         .onGeometryChange(for:Bool.self){$0.size.width < 1160} action:{ s.compact=$0 }
         .focusedSceneValue(\.session,s)
         .background(WindowReader { window in
             s.jobs=jobs; s.bindKeys(window:window)
-            if s.catalog.isLive {UpdateCenter.shared.register(s)}
+            if s.catalog.isLive && NaruApp.reviewStorage == nil {UpdateCenter.shared.register(s)}
             #if DEBUG
             if CommandLine.arguments.contains("--review"){ Review.run(s,window,jobs) }
             if (CommandLine.arguments.contains("--check-route") || CommandLine.arguments.contains("--measure-open")){ RouteReview.start(s,window) }
@@ -102,12 +107,6 @@ struct Shell:View {
         .alert("naru studio",isPresented:Binding(get:{s.error != nil},set:{if !$0{s.error=nil}})){
             Button("확인"){s.error=nil}
         } message:{Text(s.error ?? "")}
-        .onChange(of:s.wantsSignals){_,_ in s.refresh()}
-        .onChange(of:s.space){_,next in
-            s.refresh()
-            if next == .library {s.clock.pause()}
-            if next != .studio {s.studio.clean=false}
-        }
         .onDisappear { if let m=s.monitor { NSEvent.removeMonitor(m) }; s.clock.pause() }
         .sheet(isPresented:$s.devices){ DeviceSheet {url in s.ingest(url,copy:false)} }
         .sheet(isPresented:$s.exportSheet){
@@ -116,86 +115,69 @@ struct Shell:View {
             }
         }
     }
-    var chrome:some View {
-        let active=s.space
-        return NavigationSplitView(columnVisibility:Binding(get:{(narrow && s.inspectors[active] == true) ? .detailOnly : (s.side[active] ?? .all)},set:{s.side[active]=$0; if narrow && $0 != .detailOnly {s.inspectors[active]=false}})){
-            Group {
-                switch active {
-                case .library: CatalogSidebar(model:s.catalog)
-                case .bench: BenchSidebar(model:s.bench,clock:s.clock){path in s.studio.addSignal(path);s.space = .studio}
-                case .studio: StudioLayers(model:s.studio,clock:s.clock)
-                }
-            }.navigationSplitViewColumnWidth(min:180,ideal:225,max:380)
-        } detail:{
-            detail
-                .safeAreaInset(edge:.top,spacing:0) {
-                    UpdateNotice()
-                    if let message=s.catalog.storageError {
-                        Label(message,systemImage:"exclamationmark.triangle").foregroundStyle(.orange).padding(6)
-                    }
-                }
-                .navigationTitle("naru studio")
-                .navigationSubtitle(active == .library ? "Library" : s.title)
-                .inspector(isPresented:Binding(get:{s.inspectors[active] ?? (active != .bench && !narrow)},set:{s.inspectors[active]=$0})){
-                    Group {
-                        switch active {
-                        case .library: CatalogInspector(model:s.catalog)
-                        case .bench: BenchInspector(model:s.bench,clock:s.clock)
-                        case .studio: StudioInspector(model:s.studio,clock:s.clock)
-                        }
-                    }.inspectorColumnWidth(min:230,ideal:270,max:420)
-                }
-                .toolbar {
-                    ToolbarItem(placement:.principal){
-                        Picker("작업공간",selection:$s.space){
-                            ForEach(Space.allCases){p in Text(p.rawValue).tag(p)}
-                        }.labelsHidden().pickerStyle(.segmented).fixedSize().accessibilityIdentifier("spaces")
-                    }
-                    ToolbarItemGroup(placement:.primaryAction) {
-                        if active == .bench && !s.opened.isEmpty {
-                            Menu("배치",systemImage:"rectangle.split.3x1"){
-                                ForEach(Array(["카메라","다중 카메라","다중 그래프","영상과 그래프","주행 개요","저장한 배치"].enumerated()),id:\.offset){i,name in
-                                    Button(name){s.bench.preset(i)}
-                                }
-                            }
-                            Menu("패널 추가",systemImage:"plus"){
-                                ForEach(BenchKind.allCases,id:\.rawValue){kind in Button(kind.title,systemImage:kind.icon){s.bench.add(kind)}}
-                            }
-                        }
-                        if active == .studio && !s.opened.isEmpty {
-                            Button("미리보기",systemImage:"eye"){s.preview()}.help("미리보기 · Esc로 편집 복귀")
-                            Button("영상 내보내기",systemImage:"square.and.arrow.up"){s.exportSheet=true}
-                        }
-                        if active == .library {
-                            Menu("가져오기",systemImage:"plus"){
-                                Button("폴더 또는 파일 참조…"){s.choose(copy:false)}
-                                Button("라이브러리로 복사…"){s.choose(copy:true)}
-                                Button("기기에서 가져오기…"){s.devices=true}
-                            }
-                        } else if active == .bench {
-                            Menu("데이터",systemImage:"externaldrive"){
-                                Button("DBC 불러오기…"){s.selectDBC()}
-                                if let drive=s.clock.drive {
-                                    Text(drive.hasCaptureMapping ? "인코딩 인덱스 연결" : "동기화 미확인")
-                                    ForEach(drive.media.issues,id:\.self){issue in Text(issue)}
-                                    ForEach(drive.metadata.keys.sorted(),id:\.self){key in
-                                        Text(key+" · "+(drive.metadata[key] ?? ""))
-                                    }
-                                }
-                            }
-                        }
-                        JobMenu()
-                        Button("속성",systemImage:"sidebar.right"){s.inspector.toggle()}
-                    }
-                }
+    private var chrome:some View {
+        WorkspaceWindow(session:s,jobs:jobs)
+            .ignoresSafeArea(.container,edges:.top)
+    }
+}
+
+struct WorkspaceInspector:View {
+    let s:Session
+    var body:some View {
+        // A collapsed NSSplitViewItem keeps its hosting controller alive.
+        // Unmount the content so a hidden inspector cannot subscribe to time.
+        if s.showsInspector {
+            switch s.space {
+            case .library: CatalogInspector(model:s.catalog)
+            case .bench: ScrollView {BenchInspector(model:s.bench,clock:s.clock)}
+            case .studio: StudioInspector(model:s.studio,clock:s.clock)
+            }
         }
     }
-    @ViewBuilder var detail:some View {
+}
+struct WorkspaceSidebar:View {
+    let s:Session
+    var body:some View {
+            if s.showsSidebar {
+                switch s.space {
+                case .library: CatalogSidebar(model:s.catalog)
+                case .bench:
+                    VStack(spacing:0) {
+                        BenchSidebar(model:s.bench,clock:s.clock){path in s.studio.addSignal(path);s.space = .studio}
+                            .clipped()
+                        if !s.opened.isEmpty {
+                            Divider()
+                            HStack {
+                                Button("DBC 불러오기…"){s.selectDBC()}.help("CAN 신호 정의 불러오기")
+                                Spacer()
+                                RouteDetails(session:s).labelStyle(.iconOnly)
+                            }.buttonStyle(.borderless).controlSize(.small).padding(10)
+                        }
+                    }
+                case .studio: StudioLayers(model:s.studio,clock:s.clock)
+                }
+            }
+    }
+}
+struct WorkspaceContent:View {
+    let s:Session
+    var body:some View {
+        VStack(spacing:0) {
+            if !s.clean {
+                UpdateNotice()
+                if let message=s.catalog.storageError {
+                    Label(message,systemImage:"exclamationmark.triangle").foregroundStyle(.orange).padding(6)
+                }
+            }
+            content
+        }
+    }
+    @ViewBuilder private var content:some View {
         if s.space == .library {
             CatalogView(model:s.catalog,open:s.open,index:{ ids in
                 let catalog=s.catalog
-                jobs.submit("무결성 검사 · \(ids.count)개"){ _ in try await catalog.verify(ids)}
-            }).searchable(text:Binding(get:{s.catalog.query},set:{s.catalog.query=$0}),prompt:"주행 검색")
+                s.jobs.submit("무결성 검사 · \(ids.count)개"){ _ in try await catalog.verify(ids)}
+            },choose:{s.choose(copy:UserDefaults.standard.bool(forKey:"copyImport"))})
         } else if s.opened.isEmpty {
             ContentUnavailableView {
                 Label("주행을 선택하세요",systemImage:"film.stack")
@@ -205,11 +187,12 @@ struct Shell:View {
         } else {
             VStack(spacing:0){
                 if s.space == .bench {BenchView(model:s.bench,clock:s.clock)}
-                else { StudioCanvas(model:s.studio,clock:s.clock) }
-                Divider()
-                if s.clock.drive?.readyTimes == false && s.clock.panelError == nil {
-                    OpeningTimeline(clock:s.clock)
-                } else {
+                else {
+                    StudioCanvas(model:s.studio,clock:s.clock)
+                        .onTapGesture(count:2){if s.clean {s.preview()}}
+                }
+                if !s.clean {
+                    Divider()
                     RouteTimeline(clock:s.clock,studio:s.space == .studio)
                 }
             }
@@ -217,16 +200,39 @@ struct Shell:View {
     }
 }
 
-private struct OpeningTimeline:View {
-    let clock:RouteClock
+private struct RouteDetails:View {
+    let session:Session
+    @State private var showing=false
     var body:some View {
-        HStack {
-            Button(clock.playing ? "일시 정지":"재생",systemImage:clock.playing ? "pause.fill":"play.fill"){clock.toggle()}
-                .labelStyle(.iconOnly)
-            Text(clock.time,format:.number.precision(.fractionLength(2))).monospacedDigit()
-            Slider(value:Binding(get:{clock.time},set:{clock.seek($0)}),in:0...max(1,clock.duration))
-                .accessibilityLabel("주행 위치")
-            Text("약 \(Int(clock.duration))초").foregroundStyle(.secondary)
-        }.padding(12)
+        Button("주행 정보",systemImage:"info.circle") {showing.toggle()}
+            .help("주행 정보 및 DBC")
+            .popover(isPresented:$showing) {
+                RouteDetailsContent(session:session)
+            }
+    }
+}
+private struct RouteDetailsContent:View {
+    let session:Session
+    var body:some View {
+        VStack(alignment:.leading,spacing:10) {
+            Label("주행 정보",systemImage:"info.circle").font(.headline)
+            Text(session.title).font(.callout).textSelection(.enabled)
+            if let drive=session.clock.drive {
+                if let metadata=drive.slices.first(where:{$0.id==drive.focus}) {
+                    Text("현재 구간").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                    let info=metadata.info
+                    ForEach(["deviceType","version","carFingerprint","gitBranch","gitCommit","originNS","eventCount"],id:\.self){key in
+                        if let value=info[key] {LabeledContent(key,value:value).lineLimit(1).truncationMode(.middle)}
+                    }
+                    let hasCapture = !metadata.captures.isEmpty && metadata.captures.allSatisfy{$0.sof>0}
+                    Text(hasCapture ? "카메라 촬영 시각 기준" : "촬영 시각 미확인").foregroundStyle(.secondary)
+                    if !metadata.complete {Text("주행을 읽는 중").font(.caption)}
+                }
+                ForEach(drive.media.issues,id:\.self) {issue in Text(issue).foregroundStyle(.orange)}
+            }
+            Divider()
+            if let source=session.dbc {Text(source.lastPathComponent).font(.caption)}
+            Button("DBC 불러오기…"){session.selectDBC()}
+        }.font(.callout).padding(16).frame(width:325)
     }
 }

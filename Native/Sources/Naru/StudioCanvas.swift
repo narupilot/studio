@@ -4,8 +4,6 @@ import AppKit
 struct StudioCanvas: View {
     @Bindable var model: StudioModel
     var clock: RouteClock
-    @State private var previewImage: CGImage?
-    @State private var renderError: String?
     @State private var originals: [StudioItem] = []
     @State private var marquee: CGRect?
     @State private var initialSelection: Set<UUID> = []
@@ -15,7 +13,6 @@ struct StudioCanvas: View {
     @Environment(\.displayScale) private var displayScale
 
     var body: some View {
-        let request = StudioSceneRequest(scene: StudioScene(items: model.items, drive: clock.drive, duration: clock.duration), time: clock.time)
         GeometryReader { outer in
             VStack(spacing: 0) {
                 if !model.clean {
@@ -37,19 +34,10 @@ struct StudioCanvas: View {
                         (model.clean ? Color.black : Color(red: 0.055, green: 0.07, blue: 0.09))
                             .contentShape(Rectangle())
                         ZStack(alignment: .topLeading) {
-                            Group {
-                                if let previewImage {
-                                    Image(decorative: previewImage, scale: 1).resizable()
-                                } else {
-                                    Color.black.overlay {
-                                        if let renderError { Text(renderError).foregroundStyle(.white) }
-                                        else { ProgressView() }
-                                    }
-                                }
-                            }
-                            .frame(width: 1920, height: 1080)
-                            .clipped()
-                            .allowsHitTesting(false)
+                            StudioPreview(items:model.items,clock:clock)
+                                .frame(width:1920,height:1080)
+                                .clipped()
+                                .allowsHitTesting(false)
                             Color.clear.contentShape(Rectangle())
                                 .onTapGesture {
                                     if !model.clean && !model.toolPan && !NSEvent.modifierFlags.contains(.shift) { model.selection = [] }
@@ -105,17 +93,6 @@ struct StudioCanvas: View {
             }
         }
         .ignoresSafeArea(model.clean ? .all : [])
-        .task(id: request) {
-            do {
-                let image = try await StudioSceneWorker.shared.image(request.scene, at: request.time)
-                previewImage = image
-                renderError = nil
-            } catch is CancellationError {
-            } catch {
-                previewImage = nil
-                renderError = "장면을 렌더링하지 못했습니다. \(error.localizedDescription)"
-            }
-        }
     }
 
     private func canvasControls(fit: Double) -> some View {

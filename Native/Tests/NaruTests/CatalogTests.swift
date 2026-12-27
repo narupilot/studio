@@ -3,8 +3,34 @@ import Testing
 @testable import Naru
 
 @Suite @MainActor struct CatalogTests {
+    @Test func recordingDateDoesNotReplaceTheImportedFileDate() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let model = CatalogModel(live: true, storageURL: root)
+        let fileDate = Date(timeIntervalSince1970: 1_835_000_000)
+        var record = CatalogRecord(id: 101, connected: true, protected: false, indexed: false,
+            audio: false, gps: false, recordedDate: fileDate, dateFromName: false)
+        model.records[101] = record
+        #expect(model.dateSource(101) == "파일 수정 일시")
+        #expect(model.sizeText(101) == "미확인")
+        record.bytes = 2048
+        model.records[101] = record
+        #expect(model.sizeText(101) == ByteCountFormatter.string(fromByteCount: 2048, countStyle: .file))
+        let oldText = model.dateText(101)
+        record.logDetails = ["initWallTimeNS": "1772040629609080211"]
+        model.records[101] = record
+        #expect(model.dateSource(101) == "기기 기록 일시")
+        #expect(model.dateText(101) != oldText)
+        #expect(model.records[101]?.recordedDate == fileDate)
+        model.query = "2026.02"
+        #expect(model.visible == [101])
+        record.logDetails = ["initWallTimeNS": "0"]
+        model.records[101] = record
+        #expect(model.dateText(101) == oldText)
+    }
+
     @Test func fixturesAndAppend() {
-        let model = CatalogModel()
+        let model = CatalogModel(live: false)
         #expect(model.records.count == 100)
         #expect(model.duration(1) == 480)
         #expect(model.duration(2) == 4200)
@@ -22,7 +48,7 @@ import Testing
     }
 
     @Test func filteringSelectionAndProtection() {
-        let model = CatalogModel()
+        let model = CatalogModel(live: false)
         model.load(20)
         model.query = "수정"
         #expect(model.visible.isEmpty)
@@ -41,7 +67,7 @@ import Testing
     }
 
     @Test func independentStatusesAndOrdering() {
-        let model = CatalogModel()
+        let model = CatalogModel(live: false)
         model.load(100)
         #expect(model.records.values.contains { !$0.connected })
         #expect(model.records.values.contains { $0.integrity == .damaged })
@@ -68,6 +94,32 @@ import Testing
         let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
         return url
+    }
+    @Test func referenceManifestDoesNotReadOrProbeMedia() async throws {
+        let root = try temporary()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let input = root.appendingPathComponent("input", isDirectory: true)
+        try FileManager.default.createDirectory(at: input, withIntermediateDirectories: true)
+        for n in 0..<300 where n != 100 {
+            let file = input.appendingPathComponent("route--\(n)--fcamera.hevc")
+            FileManager.default.createFile(atPath: file.path, contents: nil)
+            let handle = try FileHandle(forWritingTo: file)
+            try handle.truncate(atOffset: 8 * 1024 * 1024)
+            try handle.close()
+        }
+        let model = CatalogModel(live: true, storageURL: root.appendingPathComponent("store"))
+        let ids = try await model.ingest(input, copy: false)
+        let id = try #require(ids.first)
+        #expect(ids.count == 1)
+        #expect(model.files(id).count == 299)
+        #expect(model.records[id]?.hashes.isEmpty == true)
+        #expect(model.records[id]?.integrity == .unchecked)
+        #expect(model.records[id]?.completeness == .partial)
+        #expect(model.duration(id) == 0)
+        let bytes = try #require(model.records[id]?.bytes)
+        #expect(bytes == Int64(model.files(id).count) * 8 * 1024 * 1024)
+        do { _ = try await model.ingest(input, copy: false); Issue.record("Duplicate import succeeded") }
+        catch CatalogIOError.duplicate {}
     }
     @Test func groupingAndPersistence() async throws {
         let root = try temporary()
@@ -105,6 +157,14 @@ import Testing
         let model = CatalogModel(live: true, storageURL: root.appendingPathComponent("store"))
         let ids = try await model.ingest(source, copy: false)
         let id = try #require(ids.first)
+        #expect(model.records[id]?.integrity == .unchecked)
+        #expect(model.records[id]?.hashes.isEmpty == true)
+        do { try await model.relink(id, to: source); Issue.record("Unverified reference was relinked") }
+        catch CatalogIOError.unverifiedRelink {}
+        try await model.verify(ids)
+        #expect(model.records[id]?.integrity == .baseline)
+        try await model.verify(ids)
+        #expect(model.records[id]?.integrity == .verified)
         try Data("changed".utf8).write(to: source)
         do { try await model.verify(ids); Issue.record("Damaged file passed verification") }
         catch CatalogIOError.unreadable {}
@@ -151,5 +211,44 @@ import Testing
         #expect(CatalogDisk.supported("abc--12--rlog.zst"))
         #expect(CatalogDisk.supported("drive.rlog.zst"))
         #expect(!CatalogDisk.supported("notes.txt"))
+    }
+}
+
+
+@MainActor struct CatalogPublicationTests {
+    @Test func streamNotesCannotRestoreRemovedOrReplacedRecords() async throws {
+        let root=FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer {try? FileManager.default.removeItem(at:root)}
+        let source=root.appendingPathComponent("drive--0")
+        let store=root.appendingPathComponent("library")
+        try FileManager.default.createDirectory(at:source,withIntermediateDirectories:true)
+        try Data([1]).write(to:source.appendingPathComponent("rlog.zst"))
+        let catalog=CatalogModel(live:true,storageURL:store)
+        let ids=try await catalog.ingest(source,copy:false)
+        let id=try #require(ids.first)
+        let originals=catalog.files(id)
+        catalog.recordDetails(id,for:[]){$0.seconds=99}
+        #expect(catalog.records[id]?.seconds != 99)
+        catalog.recordDetails(id,for:originals){$0.seconds=12}
+        catalog.update(ids){$0.note="last edit"}
+        let disk=CatalogModel(live:true,storageURL:store)
+        #expect(disk.records[id]?.seconds==12 && disk.records[id]?.note=="last edit")
+        catalog.recordDetails(id,for:originals){$0.seconds=15}
+        catalog.remove(ids)
+        catalog.recordDetails(id,for:originals){$0.seconds=18}
+        let finish=CatalogModel(live:true,storageURL:store)
+        #expect(finish.records[id]==nil && catalog.records[id]==nil)
+    }
+}
+
+private extension CatalogModel {
+    func appendFixture() {
+        guard !isLive else { return }
+        let id = (records.keys.max() ?? 0) + 1
+        records[id] = CatalogRecord(id: id, connected: true, protected: false, indexed: false, audio: true, gps: true)
+        scope = .all
+        collection = nil
+        query = ""
+        select(id)
     }
 }

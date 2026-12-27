@@ -1,14 +1,13 @@
 #!/bin/bash
-# CI wrapper. See naru-sign.md for the two build integration hooks.
+# CI wrapper for codesign and notarization. See README.md for required secrets.
 set +x
 set -euo pipefail
 umask 077
-if [[ $# -lt 1 ]]; then
-  echo "Usage: $0 APP_PATH [--build COMMAND ...]" >&2
+if [[ $# -ne 1 ]]; then
+  echo "Usage: $0 APP_PATH" >&2
   exit 2
 fi
 app=$1
-shift
 : "${DEVELOPER_ID:?Set DEVELOPER_ID to the Developer ID Application identity}"
 : "${SIGN_P12_BASE64:?Set SIGN_P12_BASE64 to the base64 PKCS#12 certificate}"
 : "${SIGN_P12_PASSWORD:?Set SIGN_P12_PASSWORD}"
@@ -48,16 +47,11 @@ if ! security find-identity -v -p codesigning "$keychain" | grep -F -- "$DEVELOP
   echo "Requested signing identity is missing from the temporary keychain" >&2
   exit 1
 fi
-export NARU_SIGN_IDENTITY="$DEVELOPER_ID"
-if [[ $# -gt 0 ]]; then
-  [[ $1 == --build && $# -gt 1 ]] || { echo "Expected --build COMMAND" >&2; exit 2; }
-  shift
-  # Build the PyInstaller payload with the real identity. Defer app signing.
-  NARU_DEFER_SIGN=1 DEVELOPER_ID=- NOTARY_PROFILE= "$@"
-fi
+# Only sign the app already tested and verified by CI. No compilers or
+# dependency builds run with the signing credentials in their environment.
 [[ -d "$app/Contents" ]] || { echo "App bundle missing: $app" >&2; exit 1; }
 sign_code() {
-  codesign --force --options runtime --timestamp --sign "$NARU_SIGN_IDENTITY" \
+  codesign --force --options runtime --timestamp --sign "$DEVELOPER_ID" \
     --preserve-metadata=entitlements "$1"
 }
 # Sign Mach-O leaves first, then nested code bundles in depth-first order.
@@ -71,7 +65,7 @@ while IFS= read -r -d '' item; do
   sign_code "$item"
 done < <(find "$app/Contents" -depth -type d \( -name '*.xpc' -o -name '*.app' -o -name '*.framework' \) -print0)
 if [[ -n "${NARU_APP_ENTITLEMENTS:-}" ]]; then
-  codesign --force --options runtime --timestamp --sign "$NARU_SIGN_IDENTITY" \
+  codesign --force --options runtime --timestamp --sign "$DEVELOPER_ID" \
     --entitlements "$NARU_APP_ENTITLEMENTS" "$app"
 else
   sign_code "$app"

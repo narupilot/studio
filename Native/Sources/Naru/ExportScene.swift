@@ -11,13 +11,27 @@ struct StudioScene: Sendable, Equatable {
         lhs.items == rhs.items && lhs.duration == rhs.duration && lhs.drive === rhs.drive
     }
 
+    static func channels(_ items:[StudioItem]) -> Set<String> {
+        Set(items.filter { $0.visible && !$0.path.isEmpty && !["카메라","텍스트","도형"].contains($0.kind) }.map(\.path))
+    }
+    static func traceLength(_ items:[StudioItem]) -> Double {
+        items.lazy.filter { $0.visible && $0.kind == "그래프" }.map { min(120,max(1,$0.traceSeconds ?? 30)) }.max() ?? 0
+    }
     func value(_ path: String, at time: Double) -> Double? {
         if let drive { return drive.value(path, at: time) }
+        #if DEBUG
         return sample(path, at: time)
+        #else
+        return nil
+        #endif
     }
     func unit(_ path: String) -> String {
         if let drive { return drive.unit(path) }
+        #if DEBUG
         return signalUnit(path)
+        #else
+        return ""
+        #endif
     }
     private func color(_ name: String) -> CGColor {
         switch name {
@@ -65,6 +79,7 @@ struct StudioScene: Sendable, Equatable {
         text("영상 없음", at: CGPoint(x: rect.minX + 24, y: rect.midY), size: 32,
              color: CGColor(gray: 0.75, alpha: 1), in: ctx, maxWidth: max(1, rect.width - 48))
     }
+    #if DEBUG
     private func fixture(_ rect: CGRect, source: String, time: Double, ctx: CGContext) {
         ctx.saveGState()
         ctx.clip(to: rect)
@@ -99,6 +114,7 @@ struct StudioScene: Sendable, Equatable {
         }
         ctx.restoreGState()
     }
+    #endif
     private func camera(_ source: String, at time: Double, rect: CGRect, fill: Bool, zoom: Double, ctx: CGContext) throws {
         ctx.saveGState(); defer { ctx.restoreGState() }
         ctx.clip(to: rect)
@@ -110,10 +126,14 @@ struct StudioScene: Sendable, Equatable {
             let size = CGSize(width: CGFloat(frame.width)*scale, height: CGFloat(frame.height)*scale)
             image(frame, in: CGRect(x: rect.midX-size.width/2, y: rect.midY-size.height/2, width: size.width, height: size.height), ctx: ctx)
         } else {
+            #if DEBUG
             let scale = (fill ? max(rect.width/960, rect.height/540) : min(rect.width/960, rect.height/540)) * max(1, CGFloat(zoom))
             let size = CGSize(width: 960*scale, height: 540*scale)
             fixture(CGRect(x: rect.midX-size.width/2, y: rect.midY-size.height/2, width: size.width, height: size.height),
                     source: source, time: time, ctx: ctx)
+            #else
+            throw DriveFailure("열린 주행이 없습니다.")
+            #endif
         }
     }
     private func label(_ item: StudioItem, time: Double) -> String {
@@ -144,7 +164,7 @@ struct StudioScene: Sendable, Equatable {
                 text(item.name, at: CGPoint(x: 12, y: r.midY + item.fontSize*0.34), size: item.fontSize,
                      color: tint, in: ctx, maxWidth: max(1, r.width-24))
             } else if item.kind == "그래프" {
-                let span = max(1, item.traceSeconds ?? 30)
+                let span = min(120, max(1, item.traceSeconds ?? 30))
                 let plot = r.insetBy(dx: 12, dy: 12)
                 ctx.setStrokeColor(tint); ctx.setLineWidth(3)
                 var connected = false
@@ -205,18 +225,5 @@ struct StudioScene: Sendable, Equatable {
         try draw(in: ctx, size: size, time: time)
         guard let image = ctx.makeImage() else { throw CocoaError(.fileReadUnknown) }
         return image
-    }
-}
-
-struct StudioSceneRequest: Equatable {
-    let scene: StudioScene
-    let time: Double
-}
-
-actor StudioSceneWorker {
-    static let shared = StudioSceneWorker()
-    func image(_ scene: StudioScene, at time: Double) throws -> CGImage {
-        try Task.checkCancellation()
-        return try scene.image(at: time)
     }
 }

@@ -1,141 +1,313 @@
 import Foundation
-import SQLite3
+import CryptoKit
 
-/// Immutable, independently disposable segment. SQL t always references the route origin.
-struct SegmentSlice:Sendable {
-    let id:Int, db:URL, files:[SourceFile], full:Bool
-    var info=[String:String](),units=[String:String](),gps=[GPSPoint](),frames=[FrameStamp]()
-    var origin:Int64 {Int64(info["originNS"]!)!}
-    var start:Double {Double(Int64(info["segmentStartNS"]!)!-origin)/1e9}
-    var end:Double {Double(Int64(info["endNS"]!)!-origin)/1e9}
-    init(_ file:SourceFile, files:[SourceFile], db:URL, full:Bool) throws {
-        id=file.segment;self.files=files;self.db=db;self.full=full
-        let reader=try ReadIndex(db)
-        try reader.scan("SELECT key,value FROM meta"){info[stringColumn($0,0)]=stringColumn($0,1)}
-        guard ["originNS","segmentStartNS","endNS"].allSatisfy({(Int64(info[$0] ?? "") ?? -1)>=0}),
-              info["timingOnly"] == (full ? "0":"1") else {throw DriveFailure("시간 정보 오류")}
-        try reader.scan("SELECT path,unit FROM signals"){units[stringColumn($0,0)]=stringColumn($0,1)}
-        try reader.scan("SELECT t,lat,lon FROM gps ORDER BY t"){r in
-            let p=GPSPoint(t:sqlite3_column_double(r,0),lat:sqlite3_column_double(r,1),lon:sqlite3_column_double(r,2))
-            if (-90...90).contains(p.lat) && (-180...180).contains(p.lon){gps.append(p)}
-        }
-        try reader.scan("SELECT source,segment,ordinal,t,frameID FROM frames ORDER BY t"){r in
-            frames.append(FrameStamp(source:stringColumn(r,0),segment:Int(sqlite3_column_int64(r,1)),
-                ordinal:Int(sqlite3_column_int64(r,2)),t:sqlite3_column_double(r,3),frameID:Int(sqlite3_column_int64(r,4))))
-        }
+/// Small optional hints only. No sample, raw event, video, location or file
+/// path is persisted. Source attributes and a format revision scope each entry.
+private struct SourceBounds: Codable {
+    let first, last, origin: Int64
+    private static func location(_ file: SourceFile) throws -> URL {
+        var dir = try FileManager.default.url(for:.cachesDirectory,in:.userDomainMask,appropriateFor:nil,create:true)
+        #if DEBUG
+        if let path = ProcessInfo.processInfo.environment["NARU_CACHE_DIR"] {dir=URL(fileURLWithPath:path)}
+        #endif
+        dir=dir.appendingPathComponent("studio.narupilot/StreamBounds",isDirectory:true)
+        let attrs=try FileManager.default.attributesOfItem(atPath:file.url.path)
+        guard let size=attrs[.size] as? NSNumber, let modified=attrs[.modificationDate] as? Date,
+              let inode=attrs[.systemFileNumber] as? NSNumber else {throw CocoaError(.fileReadUnknown)}
+        let fingerprint="3:\(file.url.path):\(inode):\(size):\(modified.timeIntervalSince1970.bitPattern)"
+        let key=SHA256.hash(data:Data(fingerprint.utf8)).map{String(format:"%02x",$0)}.joined()
+        return dir.appendingPathComponent(key)
+    }
+    static func cached(_ file: SourceFile) -> Self? {
+        guard let url=try? location(file), let data=try? Data(contentsOf:url), data.count<256,
+              let entry=try? JSONDecoder().decode(Self.self,from:data),
+              entry.origin>=0,entry.first>0,entry.first<=entry.last,entry.last>=entry.origin else {return nil}
+        return entry
+    }
+    func store(_ file:SourceFile) {
+        guard let url=try? Self.location(file),let data=try? JSONEncoder().encode(self) else {return}
+        try? FileManager.default.createDirectory(at:url.deletingLastPathComponent(),withIntermediateDirectories:true)
+        try? data.write(to:url,options:.atomic)
     }
 }
 
 actor RoutePlan {
-    nonisolated let files:[SourceFile]
-    let dbc:URL?
+    nonisolated let files: [SourceFile]
+    nonisolated let cameraWindows = CameraWindows()
+    nonisolated let dbcURL: URL?
+    private var dbc: DBC?
     private var groups=[Int:[SourceFile]]()
     private var logs=[Int:SourceFile]()
     private var ids=[Int]()
     private var cache=[Int:SegmentSlice]()
+    private var recency=[Int]()
+    private func touch(_ id:Int) {
+        recency.removeAll{$0==id}
+        recency.append(id)
+        while recency.count>3 {cache.removeValue(forKey:recency.removeFirst())}
+    }
     private var bounds=[Int:ClosedRange<Double>]()
     private var origin:Int64?
+    private var standaloneEnd:Double?
     private var pool:DriveMedia?
-    init(_ files:[SourceFile],dbc:URL?=nil){self.files=files;self.dbc=dbc}
+    private var available=[String:String]()
+    private(set) var reads=0
+    private(set) var hits=0
+    init(_ files:[SourceFile],dbc:URL?=nil){self.files=files;self.dbcURL=dbc}
 
     private func prepare() throws {
-        guard ids.isEmpty else{return}
+        guard ids.isEmpty else {return}
+        try Task.checkCancellation()
         groups=Dictionary(grouping:files,by:\.segment)
         for (id,group) in groups {
             logs[id]=group.first{$0.name.lowercased().contains("rlog")} ?? group.first{$0.name.lowercased().contains("qlog")}
         }
-        ids=(logs.isEmpty ? Array(groups.keys):Array(logs.keys)).sorted()
-        guard !ids.isEmpty,ids.first!>=0,ids.last!<Int.max/100 else {
-            ids.removeAll()
+        let sorted=(logs.isEmpty ? Array(groups.keys) : Array(logs.keys)).sorted()
+        guard let first=sorted.first,let last=sorted.last,first>=0,last<100_000_000 else {
             throw DriveFailure("유효한 주행 구간이 없습니다.")
         }
+        if let dbcURL {dbc=try DBC(url:dbcURL)}
+        ids=sorted
     }
 
-    private func read(_ id:Int, full:Bool) async throws ->SegmentSlice {
+    private func remember(_ slice:SegmentSlice,retain:Bool=true) throws {
         try Task.checkCancellation()
-        if let hit=cache[id],hit.full || !full {return hit}
-        guard let file=logs[id] else {throw DriveFailure("구간에 로그가 없습니다.")}
-        let base=id==ids.first ? nil : origin
-        let db=try await DriveLoader.database(file,dbc:full ? dbc:nil,origin:base,timing:!full)
-        try Task.checkCancellation()
-        let piece=try SegmentSlice(file,files:groups[id] ?? [],db:db,full:full)
-        if id==ids.first {origin=piece.origin}
-        guard piece.origin==origin,piece.end>=0,piece.start<=piece.end else {throw DriveFailure("주행 중 기준 시계가 변경되었습니다.")}
-        bounds[id]=piece.start...piece.end
-        if let active=cache[id],active.full && !full {return active}
-        if cache[id]==nil,cache.count>=5,let victim=cache.keys.max(by:{abs($0-id)<abs($1-id)}) {cache.removeValue(forKey:victim)}
-        cache[id]=piece
-        return piece
+        guard slice.complete else {return}
+        if slice.id == ids.first {origin=slice.origin}
+        guard slice.origin==origin else {throw DriveFailure("주행의 기준 시각이 바뀌었습니다.")}
+        let range=slice.start...slice.end
+        if bounds[slice.id] != range,let file=logs[slice.id] {
+            bounds[slice.id]=range
+            SourceBounds(first:slice.startNS,last:slice.endNS,origin:slice.id==ids.first ? slice.origin:0).store(file)
+        }
+        guard retain else {return}
+        available.merge(slice.units) { first,_ in first }
+        cache[slice.id]=slice
+        touch(slice.id)
     }
 
-    // Segment numbers only guide the first probe. Use measured bounds for actual selection.
-    private func locate(_ t:Double) async throws ->Int {
+    private func open(_ id:Int,_ demand:StreamDemand) throws -> LogStream {
+        try Task.checkCancellation()
+        guard let file=logs[id] else {throw DriveFailure("구간의 원본 로그가 없습니다.")}
+        reads += 1
+        return try LogStream(file:file,origin:id==ids.first ? nil:origin,demand:demand,dbc:dbc)
+    }
+    private func read(_ id:Int,_ demand:StreamDemand) throws -> SegmentSlice {
+        try Task.checkCancellation()
+        if let hit=cache[id],hit.demand.covers(demand) {touch(id);hits+=1;return hit}
+        let slice=try open(id,demand).read()
+        try remember(slice)
+        return slice
+    }
+    private func measure(_ id:Int) throws {
+        guard bounds[id]==nil,let file=logs[id] else {return}
+        if let hit=SourceBounds.cached(file),id != ids.first || hit.origin>0 {
+            if id==ids.first {origin=hit.origin}
+            if let origin,hit.last>=origin {
+                bounds[id]=Double(hit.first-origin)*1e-9...Double(hit.last-origin)*1e-9
+                return
+            }
+        }
+        try remember(open(id,.bounds).read(),retain:false)
+    }
+    func visibleSegments(_ range:ClosedRange<Double>,origin:Int64) throws -> ClosedRange<Int> {
+        try prepare()
+        self.origin=origin
+        let start=try locate(range.lowerBound,demand:.bounds)
+        let end=try locate(range.upperBound,demand:.bounds)
+        return max(ids[0],start-1)...min(ids.last!,max(start,end)+1)
+    }
+    func extent() throws -> Double? {
+        try prepare()
+        if logs.isEmpty {
+            if let standaloneEnd {return standaloneEnd}
+            // Only the last original is needed to trim a partial last minute.
+            // This runs after first presentation. No capture clock is inferred.
+            let first=ids[0],last=ids.last!
+            let lastMedia=try DriveMedia(files:groups[last] ?? [],frames:[],sharing:pool,firstSegment:first)
+            try Task.checkCancellation()
+            guard !lastMedia.times.isEmpty else{return nil}
+            standaloneEnd=lastMedia.duration
+            return standaloneEnd
+        }
+        try measure(ids.first!)
+        try measure(ids.last!)
+        return bounds[ids.last!]?.upperBound
+    }
+
+    /// The minute number is only a probe hint. Never assign sample times from it.
+    private func locate(_ t:Double, demand:StreamDemand) throws -> Int {
         if let known=bounds.filter({$0.value.contains(t)}).keys.max() {return known}
-        let estimate=ids.first!+Int(min(max(0,t/60),1e10))
+        let estimate=ids[0]+Int(min(max(0,t/60),1e9))
         var lo=0,hi=ids.count-1
         var i=ids.firstIndex(of:estimate) ?? (lo+hi)/2
         while lo<=hi {
             let id=ids[i]
-            if bounds[id]==nil {_ = try await read(id,full:false)}
-            guard let r=bounds[id] else {break}
-            if r.contains(t){return id}
-            if t<r.lowerBound {hi=i-1}else{lo=i+1}
+            if bounds[id]==nil {
+                if id==estimate {_ = try read(id,demand)} else {try measure(id)}
+            }
+            guard let span=bounds[id] else {break}
+            if span.contains(t) {return id}
+            if t<span.lowerBound {hi=i-1} else {lo=i+1}
             i=(lo+hi)/2
         }
         return ids[max(0,min(hi,ids.count-1))]
     }
 
-    enum Stage {case timing, signals, prefetch, neighborSignals}
-    func snapshot(at time:Double,stage:Stage,comparison:DriveData?=nil) async throws ->DriveData {
-        try prepare()
-        let first=ids.first!,last=ids.last!
-        if logs.isEmpty {
-            let target=min(last,first+Int(min(max(time,0)/60,1e10)))
-            let mediaFiles=[target,target+1].flatMap{groups[$0] ?? []}
-            let drive=try DriveData(plan:self,focus:target,durationHint:Double(last-first+(target<last ? 1:0))*60,exact:target>=last,
-                sharing:pool,comparison:comparison,mediaFiles:mediaFiles,mediaOrigin:first)
-            pool=drive.media
-            return drive
+    /// Fetch the original trace samples before a Studio segment without
+    /// retaining any preceding pictures, model arrays or CAN packet lists.
+    private func trace(before current:SegmentSlice,for demand:StreamDemand,
+                       excluding:Set<Int>) throws -> [String:[SamplePoint]] {
+        guard demand.traceSeconds>0,current.start>0,!demand.paths.isEmpty else{return [:]}
+        let lower=max(0,current.start-min(120,demand.traceSeconds)-0.5)
+        let columns=StreamDemand(paths:demand.paths,browse:false,cameras:false,positions:false)
+        var history=[String:[SamplePoint]](),count=0
+        for id in ids.reversed() where id<current.id {
+            try Task.checkCancellation()
+            if let end=bounds[id]?.upperBound,end<lower {break}
+            let part:SegmentSlice
+            if let hit=cache[id],hit.demand.covers(columns) {part=hit}
+            else {part=try open(id,columns).read();try remember(part,retain:false)}
+            if !excluding.contains(id) {
+                for path in demand.paths {
+                    let data=part.samples[path] ?? []
+                    let values=data.suffix(from:data.firstIndex{$0.t>=lower} ?? data.endIndex)
+                    count+=values.count
+                    guard count<=2_000_000 else {throw DriveFailure("그래프 구간을 줄이세요.")}
+                    history[path,default:[]].insert(contentsOf:values,at:0)
+                }
+            }
+            if part.start<=lower {break}
         }
-        if origin==nil {_ = try await read(first,full:false)}
-        let id=try await locate(time)
-        let current=try await read(id,full:stage == .signals || stage == .neighborSignals)
-        let next=id+1
-        if stage == .prefetch || stage == .neighborSignals {
-            if logs[next] != nil {_ = try await read(next,full:stage == .neighborSignals)}
-            if bounds[last]==nil {_ = try? await read(last,full:false)}
+        for path in history.keys {
+            if let data=history[path],zip(data,data.dropFirst()).contains(where:{$0.t>$1.t}) {
+                history[path]=data.sorted{$0.t<$1.t}
+            }
         }
-        try Task.checkCancellation()
+        return history
+    }
+
+    private func window(_ current:SegmentSlice,at t:Double,comparison:DriveData?,
+                        demand:StreamDemand) throws -> DriveData {
         var pieces=[current]
-        for neighbor in [id-1,next] {
-            if let piece=cache[neighbor] {pieces.append(piece)}
+        for neighbor in [current.id-1,current.id+1] {
+            if let slice=cache[neighbor],slice.origin==current.origin,slice.demand.covers(demand) {pieces.append(slice)}
         }
-        let hint=bounds[last]?.upperBound ?? Double(last-first+1)*60
-        let result=try DriveData(plan:self,slices:pieces,focus:id,durationHint:hint,exact:bounds[last] != nil,
-                                 sharing:pool,comparison:comparison)
+        let end=bounds[ids.last!]?.upperBound
+        var gap:ClosedRange<Double>?
+        if current.complete && t>current.end {
+            // A real gap is a stable seek result, not a pending read. Wake at the
+            // measured start of the next available segment, not a minute boundary.
+            let next=bounds.values.map(\.lowerBound).filter{$0>t}.min()
+            gap=current.end.nextUp...max(t,next?.nextDown ?? t)
+        }
+        let history=try trace(before:current,for:demand,excluding:Set(pieces.map(\.id)))
+        let result=try DriveData(plan:self,slices:pieces,focus:current.id,gap:gap,
+            durationHint:end ?? Double(ids.last!-ids[0]+1)*60,exact:end != nil,sharing:pool,
+            comparison:comparison,mediaFiles:pieces.flatMap {groups[$0.id] ?? []},available:available,history:history)
         pool=result.media
         return result
     }
 
-    /// Explicit analysis/export requests can span the route, independently of the viewport.
-    func complete(range:ClosedRange<Double>?,comparison:DriveData?) async throws ->DriveData {
-        try prepare()
-        if logs.isEmpty {
-            return try DriveData(plan:self,focus:ids.first,exact:true,sharing:pool,comparison:comparison,
-                                 mediaFiles:files,mediaOrigin:ids.first!)
+    nonisolated private static func prime(_ window:DriveData,cameras:[String]) async {
+        guard let t=window.media.times.first,t<2 else{return}
+        await withTaskGroup(of:Void.self) { tasks in
+            for source in Set(cameras) {
+                tasks.addTask { _=try? window.media.pixelBuffer(source,at:t) }
+            }
         }
-        if origin==nil {_ = try await read(ids.first!,full:range==nil)}
-        var pieces=[SegmentSlice]()
-        let start=try await locate(max(0,(range?.lowerBound ?? 0)-0.5))
+    }
+
+    typealias EarlyWindow = @MainActor @Sendable (DriveData) -> Void
+
+    /// Serve an initial prefix and continue the same stream. Each invocation
+    /// checks cancellation between message batches, including during speculation.
+    func snapshot(at t:Double,demand:StreamDemand,neighbors:Bool=false,comparison:DriveData?=nil,
+                  prime:[String]=[],early:EarlyWindow?=nil) async throws -> DriveData {
+        try prepare()
+        guard t.isFinite,t>=0 else {throw DriveFailure("주행 시각이 유효하지 않습니다.")}
+        let first=ids[0],last=ids.last!
+        if logs.isEmpty {
+            let target=min(last,first+Int(min(t/60,1e9)))
+            if t==0,let early {
+                let opening=try DriveData(plan:self,focus:target,durationHint:Double(last-first+1)*60,
+                    mediaFiles:groups[target] ?? [],mediaOrigin:first,firstVideoFrameOnly:true)
+                await early(opening)
+                try Task.checkCancellation()
+            }
+            let mediaFiles=[target,target+1].flatMap {groups[$0] ?? []}
+            let drive=try DriveData(plan:self,focus:target,durationHint:standaloneEnd ?? Double(last-first+(target<last ? 1:0))*60,
+                exact:standaloneEnd != nil || target>=last,sharing:pool,comparison:comparison,mediaFiles:mediaFiles,mediaOrigin:first)
+            if target==last,!drive.media.times.isEmpty {standaloneEnd=drive.duration}
+            pool=drive.media
+            return drive
+        }
+        if t == 0, let early, cache[first]?.demand.covers(demand) != true {
+            let stream=try open(first,demand)
+            let prefix=try stream.read(through:2.5)
+            if !prefix.complete {
+                try Task.checkCancellation()
+                let snapshot=try window(prefix,at:t,comparison:comparison,demand:demand)
+                // Decode only the first requested camera samples in parallel
+                // with native layout. Warm buffers stay in the leased decoder.
+                async let warmed:Void=Self.prime(snapshot,cameras:prime)
+                async let delivered:Void=early(snapshot)
+                // Let disk I/O and parsing continue while the window commits
+                // the first controls. Always deliver the prefix before the tail.
+                try remember(stream.read())
+                _=await (delivered,warmed)
+            } else { try remember(prefix) }
+        }
+        if origin==nil {
+            if t<1 {_ = try read(first,demand)} else {try measure(first)}
+        }
+        let id=try locate(t,demand:demand)
+        let current=try read(id,demand)
+        if neighbors || t>=current.end-0.25, logs[id+1] != nil {
+            do {_ = try read(id+1,demand)} catch is CancellationError {throw CancellationError()}
+            catch { /* A missing neighbor cannot invalidate the focused source. */ }
+        }
+        if t>0 && t<=current.start+0.25, logs[id-1] != nil { _ = try? read(id-1,demand) }
+        try Task.checkCancellation()
+        return try window(current,at:t,comparison:comparison,demand:demand)
+    }
+
+    /// Continue single-frame navigation past the in-memory window. Camera
+    /// timing is resolved from a neighboring source rather than a nominal FPS.
+    func nextFrame(after time:Double,forward:Bool,loaded:ClosedRange<Int>) async throws -> Double? {
+        try prepare()
+        let next=forward ? ids.first(where:{$0>loaded.upperBound}):ids.last(where:{$0<loaded.lowerBound})
+        guard let id=next else{return nil}
+        let data:DriveData
+        if logs.isEmpty {
+            data=try await snapshot(at:Double(id-ids[0])*60,demand:.timing)
+        } else {
+            if origin==nil {try measure(ids[0])}
+            let piece=try read(id,.timing)
+            data=try window(piece,at:piece.start,comparison:nil,demand:.timing)
+        }
+        return forward ? data.media.times.first(where:{$0>time+0.000001})
+                       : data.media.times.last(where:{$0<time-0.000001})
+    }
+
+    /// Analysis streams only the selected scalar columns. It has its own reader
+    /// and never evicts the decoder or working set of an interactive session.
+    func analyze(_ paths:Set<String>,in interval:ClosedRange<Double>) throws -> DriveData {
+        try prepare()
+        guard !logs.isEmpty else {throw DriveFailure("분석할 로그가 없습니다.")}
+        let demand=StreamDemand(paths:paths,browse:false,cameras:false,positions:false)
+        if interval.lowerBound<=0.5 {_ = try read(ids.first!,demand)} else {try measure(ids.first!)}
+        let start=try locate(max(0,interval.lowerBound-0.5),demand:demand)
+        var pieces=[SegmentSlice](), count=0
         for id in ids where id>=start {
             try Task.checkCancellation()
-            if let range,id != start,bounds[id]==nil,let end=pieces.last?.end,range.upperBound-end<65 {_ = try await read(id,full:false)}
-            if let range,let r=bounds[id],r.lowerBound>range.upperBound+0.5 {break}
-            let piece=try await read(id,full:true)
-            if let range,piece.start>range.upperBound+0.5 {break}
+            let piece=try read(id,demand)
+            if piece.start>interval.upperBound {break}
+            count+=piece.samples.values.reduce(0){$0+$1.count}
+            guard count<=4_000_000 else {throw DriveFailure("분석 범위가 너무 큽니다. 더 짧은 구간을 선택하세요.")}
             pieces.append(piece)
-            if let range,piece.end>=range.upperBound+0.5 {break}
+            if piece.end>=interval.upperBound {break}
         }
-        return try DriveData(plan:self,slices:pieces,focus:start,exact:true,sharing:pool,comparison:comparison)
+        return try DriveData(plan:self,slices:pieces,focus:start,durationHint:interval.upperBound)
     }
 }
