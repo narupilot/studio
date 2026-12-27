@@ -26,7 +26,7 @@ import QuartzCore
     static func bench() { mark("bench") }
     static func frame() { mark("frame") }
     private(set) static var last:[String:FrameStamp] = [:]
-    private(set) static var receipts:[String:[(wall:Double, t:Double, skew:Double)]] = [:]
+    private(set) static var receipts:[String:[(wall:Double, t:Double, skew:Double, sample:FrameStamp)]] = [:]
     private static var renderers=NSMapTable<NSString,AVSampleBufferVideoRenderer>.strongToWeakObjects()
     static func register(_ renderer:AVSampleBufferVideoRenderer,key:String) {
         renderers.setObject(renderer,forKey:key as NSString)
@@ -79,11 +79,11 @@ import QuartzCore
         }
         print(key,"paused pixel",renderer.displayedPixelBuffer() != nil,"status",renderer.status.rawValue)
     }
-    private(set) static var submissions:[String:[(t:Double,lead:Double)]] = [:]
+    private(set) static var submissions:[String:[(t:Double,lead:Double,sample:FrameStamp)]] = [:]
     static func submit(_ source:String,stamp:FrameStamp,now:Double) {
         guard started != nil else{return}
         mark("enqueue")
-        if recording {submissions[source,default:[]].append((stamp.t,stamp.t-now))}
+        if recording {submissions[source,default:[]].append((stamp.t,stamp.t-now,stamp))}
     }
     static var recording=false
     private(set) static var scenes:[(wall:Double,t:Double)] = []
@@ -93,7 +93,7 @@ import QuartzCore
     static func delivered(_ source:String,stamp:FrameStamp,now:Double) {
         guard started != nil else{return}
         last[source]=stamp
-        if recording {receipts[source,default:[]].append((CACurrentMediaTime(),stamp.t,stamp.t-now))}
+        if recording {receipts[source,default:[]].append((CACurrentMediaTime(),stamp.t,stamp.t-now,stamp))}
     }
     static func ready(_ data:DriveData) {
         if data.readyTimes {mark("timing")}

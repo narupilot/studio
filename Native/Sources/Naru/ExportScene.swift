@@ -136,10 +136,21 @@ struct StudioScene: Sendable, Equatable {
             #endif
         }
     }
+    static func formattedNumber(_ value: Double, digits: Int) -> String {
+        let text = String(format: "%.*f", min(4, max(0, digits)), value)
+        // Suppress only a sign on a rounded display zero. Analysis and
+        // source values keep their full precision and direction.
+        if text.first == "-", text.dropFirst().allSatisfy({ $0 == "0" || $0 == "." }) {
+            return String(text.dropFirst())
+        }
+        return text
+    }
+
     private func label(_ item: StudioItem, time: Double) -> String {
         guard let v = value(item.path, at: time), v.isFinite else { return "—" }
-        let digits = min(4, max(0, item.decimals ?? (item.path == "route.distance" ? 1 : 0)))
-        return String(format: "%.*f", digits, v) + (unit(item.path).isEmpty ? "" : " " + unit(item.path))
+        let digits = item.decimals ?? (item.path == "route.distance" ? 1 : 0)
+        let suffix = unit(item.path)
+        return Self.formattedNumber(v, digits: digits) + (suffix.isEmpty ? "" : " " + suffix)
     }
     private func layer(_ item: StudioItem, at time: Double, ctx: CGContext) throws {
         guard item.width.isFinite, item.height.isFinite, item.width > 0, item.height > 0,

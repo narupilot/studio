@@ -292,7 +292,7 @@ import SwiftUI
             if env["NARU_SCRUB"] == "1" {
                 // First scrub within a GOP / file, then force file changes.
                 // Each round ends at a known non-integer position.
-                for span in [min(end, 55), end] {
+                for span in [end > 8 ? min(end / 2, 55) : end, end] {
                     let plan = clock.drive!.plan
                     let reads = await plan.reads
                     let begin = CACurrentMediaTime()
@@ -395,14 +395,20 @@ import SwiftUI
                     let rows = times.map { String(Int64(($0 * 1e9).rounded())) }.joined(separator: "\n")
                     try Data(rows.utf8).write(to: URL(fileURLWithPath: destination), options: .withoutOverwriting)
                 }
-                let gaps=zip(submitted,submitted.dropFirst()).filter{$1.t-$0.t>0.076}
+                func discontinuous(_ a: FrameStamp, _ b: FrameStamp) -> Bool {
+                    if a.usesMovieTime && b.usesMovieTime && a.segment == b.segment {
+                        return b.ordinal != a.ordinal + 1
+                    }
+                    return b.t - a.t > 0.076
+                }
+                let gaps=zip(submitted,submitted.dropFirst()).filter{discontinuous($0.sample,$1.sample)}
                 let lead=submitted.map{$0.lead*1000}.sorted()
                 print(source,"enqueued",submitted.count,"skipped",gaps.count,"lead_p50_ms",lead.isEmpty ? 0:lead[lead.count/2])
                 await LoadMetrics.systemReport(source)
                 let data=LoadMetrics.receipts[source] ?? []
                 guard data.count>2 else {throw DriveFailure(source+" 재생 프레임 부족")}
                 let wallGaps=zip(data,data.dropFirst()).map{1000*($1.wall-$0.wall)}.sorted()
-                let sourceGaps=zip(data,data.dropFirst()).filter{$1.t-$0.t>0.076}
+                let sourceGaps=zip(data,data.dropFirst()).filter{discontinuous($0.sample,$1.sample)}
                 for (a,b) in sourceGaps.prefix(8) {
                     print("gap",source,a.t,b.t,"wall_ms",1000*(b.wall-a.wall))
                 }

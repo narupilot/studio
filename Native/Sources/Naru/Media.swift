@@ -14,6 +14,13 @@ struct FrameStamp: Sendable, Hashable {
     var captureNS: Int64?
     var publishedNS: Int64?
     var endOfFrameNS: Int64?
+    // A standalone movie with one continuous edit explicitly schedules each
+    // sample. A capture timestamp, by contrast, identifies a measurement.
+    var usesMovieTime = false
+
+    func displayTime(after previous: Double) -> Double {
+        usesMovieTime ? t : previous + (t - previous) / 2
+    }
 }
 
 enum MediaError: LocalizedError {
@@ -204,12 +211,14 @@ final class DriveMedia: @unchecked Sendable {
                             values = try pool.withResource(for:file.url) { decoder in
                                 let count = try decoder.totalCount()
                                 let base = decoder.presentationTime(at: 0) ?? 0
+                                let continuous = decoder.continuousMovie
                                 movieEnd = decoder.presentationEnd.map { Double(segment - origin) * 60 + $0 }
                                 return try (0..<count).map { ordinal in
                                     if ordinal.isMultiple(of: 256) { try Task.checkCancellation() }
                                     let local = decoder.presentationTime(at: ordinal).map { $0 - base } ?? Double(ordinal) / 20
                                     return FrameStamp(source: source, segment: segment, ordinal: ordinal,
-                                        t: Double(segment - origin) * 60 + max(0, local), frameID: ordinal)
+                                        t: Double(segment - origin) * 60 + max(0, local), frameID: ordinal,
+                                        usesMovieTime: continuous)
                                 }
                             }
                         }
@@ -254,7 +263,20 @@ final class DriveMedia: @unchecked Sendable {
         var end = 0.0
         for (source, samples) in grouped {
             let tails = presentationEnds[source] ?? [:]
-            coverage[source] = Self.intervals(samples.map(\.t)).map { run in
+            let runs: [ClosedRange<Double>]
+            if samples.contains(where: \.usesMovieTime) {
+                // Within a continuous movie edit, a long presentation is a
+                // held picture. Never join across files or unknown edits.
+                runs = (segmentStamps[source] ?? [:]).values.flatMap { part -> [ClosedRange<Double>] in
+                    if let first = part.first, first.usesMovieTime, let last = part.last {
+                        return [first.t...last.t]
+                    }
+                    return Self.intervals(part.map(\.t))
+                }.sorted { $0.lowerBound < $1.lowerBound }
+            } else {
+                runs = Self.intervals(samples.map(\.t))
+            }
+            coverage[source] = runs.map { run in
                 // A 20 fps sample at 1.95 is still the displayed picture at
                 // 1.9667 in a 2 s movie. Never extend a logged capture or
                 // invent a sample for a hole inside the file.
@@ -314,6 +336,8 @@ final class DriveMedia: @unchecked Sendable {
             let mid = (lo + hi) / 2
             if entries[mid].t < time { lo = mid + 1 } else { hi = mid }
         }
+        if lo < entries.count, entries[lo].t == time { return entries[lo] }
+        if lo > 0, entries[lo - 1].usesMovieTime { return entries[lo - 1] }
         let index = lo == 0 ? 0 : lo == entries.count ? lo - 1 :
             (time - entries[lo - 1].t <= entries[lo].t - time ? lo - 1 : lo)
         return entries[index]
@@ -331,7 +355,9 @@ final class DriveMedia: @unchecked Sendable {
             if all[mid].t<=value.t {lo=mid+1} else {hi=mid}
         }
         guard let run=storedCoverage[value.source]?.first(where:{$0.contains(value.t)}) else {return []}
-        return Array(all[lo...].prefix(limit).prefix(while:{$0.t-value.t<0.5 && $0.t<=run.upperBound}))
+        return Array(all[lo...].prefix(limit).prefix(while: {
+            $0.t <= run.upperBound && (value.usesMovieTime || $0.t - value.t < 0.5)
+        }))
     }
 
     /// Validate the requested ordinal without scanning the remainder of the file.
@@ -477,6 +503,7 @@ private final class MediaDecoder {
         return container?.presentationTime(at: ordinal)
     }
     var presentationEnd: Double? { container?.presentationEnd }
+    var continuousMovie: Bool { container?.continuousEdit == true }
     var hardwareAccelerated: Bool? { elementary?.hardwareAccelerated }
     func close() { elementary?.close() }
 
@@ -527,6 +554,11 @@ private final class ContainerDecoder {
     private let requiresTransform: Bool
     private var timestamps: [CMTime] = []
     private var lastReaderEnd = CMTime.invalid
+    var continuousEdit: Bool {
+        guard cursor != nil, let end = presentationEnd, let last = timestamps.last,
+              let first = timestamps.first else { return false }
+        return end.isFinite && end > CMTimeSubtract(last, first).seconds
+    }
     var presentationEnd: Double? {
         guard finished, let first = timestamps.first else { return nil }
         let end = cursor.map { CMTimeRangeGetEnd($0.mapping.target) } ?? lastReaderEnd
@@ -579,6 +611,7 @@ private final class ContainerDecoder {
                     guard time.isNumeric, timestamps.last.map({ CMTimeCompare(time, $0) >= 0 }) ?? true else {
                         throw MediaError.invalid("영상 표시 시각을 확인할 수 없습니다.")
                     }
+                    guard timestamps.count < 1_000_000 else { throw MediaError.invalid("영상 시간 인덱스 제한 초과") }
                     timestamps.append(time)
                     if cursor.sample.stepInPresentationOrder(byCount: 1) != 1 {
                         finished = true

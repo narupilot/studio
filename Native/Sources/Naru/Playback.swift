@@ -223,7 +223,7 @@ private struct Presentation: @unchecked Sendable {
             show(frame,stamp:stamp,drive:drive)
             return
         }
-        if let displayed,stamp.t<displayed.t || stamp.t-displayed.t>0.35 {clearPrediction()}
+        if let displayed, stamp.t < displayed.t || (!stamp.usesMovieTime && stamp.t-displayed.t > 0.35) { clearPrediction() }
         if stamp==requested {queued=worker?.isCancelled==true;return}
         if let requested,worker?.isCancelled == false,clock.playing,stamp.t>=requested.t,stamp.t-requested.t<0.25 {
             queued=true; return
@@ -245,7 +245,11 @@ private struct Presentation: @unchecked Sendable {
                 self.state.show("탐색 중")
             }
         }
-        let key=source, timed=clock.mediaTimebase != nil, decoder=media
+        let key=source, decoder=media
+        // A held movie picture can start much earlier than the paused
+        // playhead. Present it immediately instead of submitting a late PTS.
+        let timed = clock.mediaTimebase != nil && (clock.playing || !stamp.usesMovieTime)
+        let requestEpoch = clock.discontinuity
         let work=Task.detached(priority:.userInitiated) { () throws -> Presentation? in
             guard let buffer=try decoder.pixelBuffer(key,at:stamp.t) else{return nil}
             try Task.checkCancellation()
@@ -256,14 +260,19 @@ private struct Presentation: @unchecked Sendable {
             let result=await work.result
             guard let self,self.generation==token,let clock=self.clock,clock.drive?.plan === drive.plan else{return}
             self.worker=nil; self.requested=nil; self.feedback?.cancel(); self.feedback=nil
-            if !work.isCancelled {
+            if !work.isCancelled && requestEpoch == clock.discontinuity {
                 switch result {
                 case .success(.some(let frame)):self.show(frame,stamp:stamp,drive:drive)
                 case .success(.none):self.clear(key+" · 프레임 없음")
                 case .failure(let error):self.clear(error.localizedDescription)
                 }
             }
-            if self.queued {self.queued=false;self.update(clock.time)}
+            // Even a seek back to the same stamp may have cancelled its
+            // in-flight decode. Re-read the latest demand after a clock jump.
+            if self.queued || requestEpoch != clock.discontinuity {
+                self.queued=false
+                self.update(clock.time)
+            }
         }
     }
 
@@ -306,9 +315,10 @@ private struct Presentation: @unchecked Sendable {
         ready=ready.filter {next.contains($0.key)}
         let missing=next.enumerated().compactMap { index, frame -> (FrameStamp,Double)? in
             guard ready[frame]==nil else{return nil}
-            // Same nearest-capture boundary as inspection and offline rendering.
+            // Match inspection and export. A container PTS is the start
+            // of a picture, while camera captures use the nearest sample.
             let previous=index>0 ? next[index-1].t:stamp.t
-            return (frame,previous+(frame.t-previous)/2)
+            return (frame,frame.displayTime(after: previous))
         }
         predicting=stamp
         guard !missing.isEmpty else{return}
@@ -328,7 +338,7 @@ private struct Presentation: @unchecked Sendable {
     }
     private func store(_ image:Presentation,for stamp:FrameStamp,from start:FrameStamp) {
         guard !Task.isCancelled,predicting==start,let current=displayed,
-              stamp.t>current.t,stamp.t-current.t<0.5,ready.count<4 else{return}
+              stamp.t>current.t,(stamp.usesMovieTime || stamp.t-current.t<0.5),ready.count<4 else{return}
         ready[stamp]=image
         submitReady()
     }

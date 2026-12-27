@@ -4,6 +4,50 @@ import AVFoundation
 @testable import Naru
 
 struct ExportSceneTests {
+    @Test func variableMovieHoldsItsPictureWithoutConcealingCaptureGaps() throws {
+        let url = Bundle.module.resourceURL!.appendingPathComponent("Fixtures/hold.mp4")
+        let source = SourceFile(url: url, segment: 0, name: "fcamera.mp4")
+        let movie = try DriveMedia(files: [source], frames: [])
+        #expect(movie.times.count == 12)
+        #expect(movie.coverage["Road"]?.count == 1)
+        #expect(!movie.synchronized)
+        let held = try #require(movie.nearestStamp("Road", at: 0.15))
+        let next = try #require(movie.nearestStamp("Road", at: 0.9))
+        #expect(held.ordinal == 3 && next.ordinal == 4)
+        #expect(movie.nearestStamp("Road", at: 0.89999) == held)
+        #expect(next.displayTime(after: held.t) == 0.9)
+        #expect(movie.successors(of: held, limit: 1) == [next])
+        #expect(movie.nearestStamp("Road", at: 1.3) == nil)
+        for (t, expected) in [(0.89, 65), (0.9, 76), (0.57, 65)] {
+            let pixel = try #require(try movie.pixelBuffer("Road", at: t))
+            try #require(CVPixelBufferLockBaseAddress(pixel, .readOnly) == kCVReturnSuccess)
+            defer { CVPixelBufferUnlockBaseAddress(pixel, .readOnly) }
+            let base = try #require(CVPixelBufferGetBaseAddressOfPlane(pixel, 0))
+            let offset = CVPixelBufferGetBytesPerRowOfPlane(pixel, 0) * 48 + 80
+            #expect(abs(Int(base.load(fromByteOffset: offset, as: UInt8.self)) - expected) <= 4)
+        }
+        let captures = movie.times.enumerated().map { i, time in
+            FrameStamp(source: "Road", segment: 0, ordinal: i, t: time, frameID: i,
+                       captureNS: Int64((time * 1e9).rounded()))
+        }
+        let recorded = try DriveMedia(files: [source], frames: captures)
+        #expect(recorded.coverage["Road"]?.count == 2)
+        #expect(recorded.nearestStamp("Road", at: 0.57) == nil)
+        #expect(recorded.successors(of: captures[3], limit: 1).isEmpty)
+        let later = SourceFile(url: url, segment: 2, name: "fcamera.mp4")
+        let separate = try DriveMedia(files: [source, later], frames: [])
+        #expect(separate.coverage["Road"]?.count == 2)
+        #expect(separate.nearestStamp("Road", at: 60) == nil)
+        #expect(separate.nearestStamp("Road", at: 120.8)?.ordinal == 3)
+    }
+
+    @Test func studioShowsRoundedZeroWithoutLosingNegativeNumbers() {
+        #expect(StudioScene.formattedNumber(-0.31, digits: 0) == "0")
+        #expect(StudioScene.formattedNumber(-0.31, digits: 1) == "-0.3")
+        #expect(StudioScene.formattedNumber(-0.001, digits: 2) == "0.00")
+        #expect(StudioScene.formattedNumber(-0.0, digits: 4) == "0.0000")
+    }
+
     @Test func reorderedMovieUsesPresentationPixelsAcrossSeeks() throws {
         let url = Bundle.module.resourceURL!.appendingPathComponent("Fixtures/reordered.mp4")
         let file = SourceFile(url: url, segment: 0, name: url.lastPathComponent)

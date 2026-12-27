@@ -16,3 +16,10 @@ ffmpeg -v error -filter_threads 1 -threads 1 -f lavfi \
   -frames:v 40 -an -c:v libx265 -pix_fmt yuv420p -preset ultrafast \
   -x265-params 'log-level=error:info=0:pools=none:frame-threads=1:bframes=3:b-adapt=0:keyint=20:min-keyint=20:scenecut=0' \
   -tag:v hvc1 -movflags +faststart -y Tests/NaruTests/Fixtures/reordered.mp4
+
+# Variable frame rate. The picture at 150 ms stays on screen until 900 ms.
+ffmpeg -v error -filter_threads 1 -f lavfi \
+  -i 'nullsrc=s=160x96:r=20,geq=lum=32+N*11:cb=128:cr=128,setpts=N+14*gte(N\,4)' \
+  -frames:v 12 -an -c:v libx264 -pix_fmt yuv420p -threads 1 -bf 0 \
+  -bsf:v filter_units=remove_types=6 -fps_mode passthrough -movflags +faststart \
+  -y Tests/NaruTests/Fixtures/hold.mp4
