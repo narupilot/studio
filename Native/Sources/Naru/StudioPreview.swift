@@ -110,7 +110,7 @@ private struct PreviewHost: NSViewRepresentable {
         pending = nil
         let task = Task.detached(priority: .userInitiated) {
             try Task.checkCancellation()
-            return try autoreleasepool { try request.scene.image(at: request.time) }
+            return try await request.scene.image(at: request.time)
         }
         work = task
         Task { [weak self] in

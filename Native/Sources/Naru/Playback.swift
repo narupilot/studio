@@ -251,7 +251,7 @@ private struct Presentation: @unchecked Sendable {
         let timed = clock.mediaTimebase != nil && (clock.playing || !stamp.usesMovieTime)
         let requestEpoch = clock.discontinuity
         let work=Task.detached(priority:.userInitiated) { () throws -> Presentation? in
-            guard let buffer=try decoder.pixelBuffer(key,at:stamp.t) else{return nil}
+            guard let buffer=try await decoder.pixelBuffer(key,at:stamp.t) else{return nil}
             try Task.checkCancellation()
             return try Presentation(buffer,at:min(time,stamp.t),timed:timed)
         }
@@ -327,7 +327,7 @@ private struct Presentation: @unchecked Sendable {
             for (frame,deadline) in missing {
                 guard !Task.isCancelled else{return}
                 do {
-                    guard let pix=try media.pixelBuffer(key,at:frame.t) else{break}
+                    guard let pix=try await media.pixelBuffer(key,at:frame.t) else{break}
                     let sample=try Presentation(pix,at:deadline,timed:timed)
                     guard !Task.isCancelled else{return}
                     await self?.store(sample,for:frame,from:stamp)

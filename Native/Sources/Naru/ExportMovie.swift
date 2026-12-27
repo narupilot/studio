@@ -55,6 +55,13 @@ enum StudioMovieExporter {
     }
     /// Writes alongside the destination and commits with an atomic rename after successful finalization.
     static func write(scene: StudioScene, settings: StudioMovieSettings, progress: @escaping @Sendable (Double) -> Void) async throws {
+        try await withTaskExecutorPreference(MediaWorkers.export, isolation: nil) {
+            try await writeFile(scene: scene, settings: settings, progress: progress)
+        }
+    }
+
+    private static func writeFile(scene: StudioScene, settings: StudioMovieSettings,
+                                  progress: @escaping @Sendable (Double) -> Void) async throws {
         let span = settings.range.upperBound - settings.range.lowerBound
         guard settings.fps > 0, settings.height > 0, span.isFinite, span > 0,
               settings.range.lowerBound >= 0, settings.range.upperBound <= scene.duration,

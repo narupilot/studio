@@ -6,7 +6,8 @@ cd "$(dirname "$0")"
 info="$app/Contents/Info.plist"
 bin="$app/Contents/MacOS/Naru"
 codesign --verify --deep --strict "$app"
-lipo -verify_arch arm64 "$bin"
+# Xcode 26 parses every argument following -verify_arch as a CPU type.
+lipo "$bin" -verify_arch arm64
 test "$(plutil -extract CFBundleIdentifier raw -o - "$info")" = studio.narupilot.app
 test "$(plutil -extract CFBundleShortVersionString raw -o - "$info")" = "$(cat VERSION)"
 test "$(plutil -extract CFBundleVersion raw -o - "$info")" = "$(python3 release.py build)"

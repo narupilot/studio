@@ -120,7 +120,7 @@ struct StudioScene: Sendable, Equatable {
         ctx.clip(to: rect)
         ctx.setFillColor(CGColor(gray: 0, alpha: 1)); ctx.fill(rect)
         if let drive {
-            guard let frame = try drive.media.frame(source, at: time) else { slate(rect, ctx: ctx); return }
+            guard let frame = try drive.media.imageForRendering(source, at: time) else { slate(rect, ctx: ctx); return }
             let sx = rect.width / CGFloat(frame.width), sy = rect.height / CGFloat(frame.height)
             let scale = (fill ? max(sx, sy) : min(sx, sy)) * max(1, CGFloat(zoom))
             let size = CGSize(width: CGFloat(frame.width)*scale, height: CGFloat(frame.height)*scale)
@@ -226,7 +226,11 @@ struct StudioScene: Sendable, Equatable {
         try camera("Road", at: time, rect: canvas, fill: true, zoom: 1, ctx: ctx)
         for item in items where item.visible { try layer(item, at: time, ctx: ctx) }
     }
-    func image(at time: Double, size: CGSize = CGSize(width: 1920, height: 1080)) throws -> CGImage {
+    func image(at time: Double, size: CGSize = CGSize(width: 1920, height: 1080)) async throws -> CGImage {
+        try await MediaWorkers.playback.run { try render(at: time, size: size) }
+    }
+
+    private func render(at time: Double, size: CGSize) throws -> CGImage {
         let width = Int(size.width), height = Int(size.height)
         guard width > 0, height > 0,
               let ctx = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: width*4,
