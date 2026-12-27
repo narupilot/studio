@@ -29,11 +29,18 @@ jobs:
           bash stream-sdk.sh
           grep -E '^(pycapnp|zstandard|Jinja2|MarkupSafe)==' ../Workers/RLogWorker/requirements-lock.txt > .build/oracle.txt
           python -m pip install -r .build/oracle.txt
-      - name: Tests
+      - name: Decoder and release tests
         run: |
           python -m unittest discover -s Decoder
           python -m unittest discover -s Tests/Release
-          swift test
+      - name: Build native tests
+        run: swift build --build-tests
+      - name: XCTest
+        timeout-minutes: 4
+        run: swift test --skip-build --enable-xctest --disable-swift-testing
+      - name: Swift Testing
+        timeout-minutes: 4
+        run: python Tests/run_swift_testing.py
       - name: Native app and window smoke test
         run: |
           bash bundle.sh
