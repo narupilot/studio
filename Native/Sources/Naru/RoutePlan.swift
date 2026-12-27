@@ -60,7 +60,7 @@ actor RoutePlan {
         try Task.checkCancellation()
         groups=Dictionary(grouping:files,by:\.segment)
         for (id,group) in groups {
-            logs[id]=group.first{$0.name.lowercased().contains("rlog")} ?? group.first{$0.name.lowercased().contains("qlog")}
+            logs[id] = CatalogDisk.preferredLog(group)
         }
         let sorted=(logs.isEmpty ? Array(groups.keys) : Array(logs.keys)).sorted()
         guard let first=sorted.first,let last=sorted.last,first>=0,last<100_000_000 else {

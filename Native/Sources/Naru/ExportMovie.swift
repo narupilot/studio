@@ -30,6 +30,15 @@ struct StudioMovieSettings: Sendable {
 }
 
 enum StudioMovieExporter {
+    // A one-ULP difference after subtracting In/Out points must not
+    // produce an extra frame. Preserve genuine fractional frame intervals.
+    static func frameCount(for range: ClosedRange<Double>, fps: Int) -> Int {
+        let frames = (range.upperBound - range.lowerBound) * Double(fps)
+        let nearest = frames.rounded()
+        let tolerance = max(frames.ulp, range.upperBound.ulp * Double(fps)) * 4
+        return max(1, Int(abs(frames - nearest) <= tolerance ? nearest : ceil(frames)))
+    }
+
     private static func failure(_ message: String) -> NSError {
         NSError(domain: "Naru.MovieExport", code: 1, userInfo: [NSLocalizedDescriptionKey: message])
     }
@@ -84,7 +93,7 @@ enum StudioMovieExporter {
         writer.add(input)
         guard writer.startWriting() else { throw writer.error ?? failure("영상 인코더를 시작할 수 없습니다.") }
         writer.startSession(atSourceTime: .zero)
-        let count = Int(ceil(span * Double(settings.fps)))
+        let count = frameCount(for: settings.range, fps: settings.fps)
         let plan = scene.drive.map { RoutePlan($0.plan.files,dbc:$0.plan.dbcURL) }
         let demand=StreamDemand(paths:StudioScene.channels(scene.items),browse:false,positions:false,
                                 traceSeconds:StudioScene.traceLength(scene.items))
@@ -113,9 +122,14 @@ enum StudioMovieExporter {
                 else if !window.hasLogs {loaded=time...max(time,floor(time/60)*60+60-0.000001)}
                 else {loaded=time...max(time,min(time+0.5,window.media.times.first(where:{$0>time}) ?? time+0.5))}
             }
-            try draw(current, into: pixel, time: time, width: settings.width, height: settings.height)
-            guard adaptor.append(pixel, withPresentationTime: CMTime(value: Int64(frame), timescale: Int32(settings.fps))) else {
-                throw writer.error ?? failure("영상 프레임을 기록하지 못했습니다.")
+            // The async job may process many thousands of frames before its
+            // executor drains Objective-C temporaries from file reads and CI.
+            // Keep only the pixel buffer retained by AVAssetWriter across frames.
+            try autoreleasepool {
+                try draw(current, into: pixel, time: time, width: settings.width, height: settings.height)
+                guard adaptor.append(pixel, withPresentationTime: CMTime(value: Int64(frame), timescale: Int32(settings.fps))) else {
+                    throw writer.error ?? failure("영상 프레임을 기록하지 못했습니다.")
+                }
             }
             if frame % max(1, settings.fps/4) == 0 { progress(Double(frame)/Double(count)) }
         }

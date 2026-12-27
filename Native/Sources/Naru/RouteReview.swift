@@ -191,15 +191,47 @@ import SwiftUI
         print("Native toolbar PASS")
     }
 
-    // Optional lab run. Instrument the real window and the same camera surfaces
-    // the user sees. Only a private, disposable catalog is opened by this mode.
+    // Profile a real Job Center operation in a separate process. The unit
+    // runner's own allocator and the second pass verifying the movie can
+    // otherwise be mistaken for memory held by the exporter.
+    private static func measureExport(_ session: Session, destination: URL) async throws {
+        guard let drive = session.clock.drive, destination.pathExtension.lowercased() == "mp4",
+              !FileManager.default.fileExists(atPath: destination.path) else {
+            throw DriveFailure("새 MP4 저장 위치를 지정하세요.")
+        }
+        let length = session.clock.duration
+        let camera = StudioItem(name:"Road", path:"Road", kind:"카메라", width:1920, height:1080)
+        let speed = StudioItem(name:"Speed", path:"carState.vEgo")
+        let scene = StudioScene(items:[camera, speed], drive:drive, duration:length)
+        let settings = StudioMovieSettings(url:destination, range:0...length, fps:20, height:720, codec:.hevc)
+        session.space = .studio
+        let started = CACurrentMediaTime()
+        let job = session.jobs.submit("전체 내보내기") { report in
+            try await StudioMovieExporter.write(scene:scene, settings:settings, progress:report)
+        }
+        var previous = -1
+        while job.task != nil {
+            try await Task.sleep(for:.milliseconds(300))
+            let stage = Int((job.progress ?? 0) * 20)
+            if stage != previous {
+                print("export progress", stage * 5, "percent", CACurrentMediaTime() - started)
+                fflush(stdout)
+                previous = stage
+            }
+        }
+        guard job.complete else { throw DriveFailure(job.state) }
+        print("Studio job finished", length, CACurrentMediaTime() - started)
+    }
+
+    // Optional lab run. Only a private, disposable catalog is opened by this mode.
     private static func exercise(_ s:Session,_ window:NSWindow) async throws {
         let env=ProcessInfo.processInfo.environment
         let clock=s.clock
         let path=env["NARU_WINDOW_CAPTURES"]
         let seconds=Double(env["NARU_PLAY_SECONDS"] ?? "") ?? 0
         let seek=env["NARU_CHECK_SEEK"]=="1"
-        guard seek || path != nil || seconds>0 else{return}
+        let movie = env["NARU_EXPORT_720P"]
+        guard seek || path != nil || seconds>0 || movie != nil else{return}
         @MainActor func wait(_ label:String,_ condition:()->Bool) async throws {
             let end=CACurrentMediaTime()+15
             while !condition() {
@@ -238,6 +270,10 @@ import SwiftUI
         }
         try await wait("재생 범위"){clock.durationKnown && clock.drive?.partial==false}
         print("duration",clock.duration,"bounds+data reads",await clock.drive!.plan.reads)
+        if let movie {
+            try await measureExport(s, destination: URL(fileURLWithPath: movie))
+            return
+        }
         if seek {
             let end=clock.duration
             for fraction in [0.83,0.24,0.59,0.33,0.94,0.52,0.14,0.81] {

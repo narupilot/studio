@@ -42,16 +42,27 @@ struct CatalogProbe: Sendable {
 
 enum CatalogDisk {
     static let videos: Set<String> = ["mp4", "mov", "m4v", "hevc", "h265", "h264", "ts"]
-    static func supported(_ name: String) -> Bool {
+    enum LogKind: String, CaseIterable { case rlog, qlog }
+    static func logKind(_ name: String) -> LogKind? {
         let lower = name.lowercased()
-        return videos.contains((lower as NSString).pathExtension) ||
-            lower == "rlog" || lower == "qlog" ||
-            lower.hasSuffix(".rlog.zst") || lower.hasSuffix(".qlog.zst") ||
-            lower == "rlog.zst" || lower == "qlog.zst" ||
-            lower.hasSuffix("--rlog.zst") || lower.hasSuffix("--qlog.zst") ||
-            lower.hasSuffix(".rlog.bz2") || lower.hasSuffix(".qlog.bz2") ||
-            lower == "rlog.bz2" || lower == "qlog.bz2" ||
-            lower.hasSuffix("--rlog.bz2") || lower.hasSuffix("--qlog.bz2")
+        let stem = lower.hasSuffix(".zst") || lower.hasSuffix(".bz2") ? String(lower.dropLast(4)) : lower
+        return LogKind.allCases.first { kind in
+            stem == kind.rawValue || stem.hasSuffix("." + kind.rawValue) || stem.hasSuffix("--" + kind.rawValue)
+        }
+    }
+    static func preferredLog(_ sources: [SourceFile]) -> SourceFile? {
+        var summary: SourceFile?
+        for source in sources {
+            switch logKind(source.name) {
+            case .rlog: return source
+            case .qlog: if summary == nil { summary = source }
+            case nil: break
+            }
+        }
+        return summary
+    }
+    static func supported(_ name: String) -> Bool {
+        videos.contains((name as NSString).pathExtension.lowercased()) || logKind(name) != nil
     }
     static func splitSegment(_ s: String) -> (String, Int, String?)? {
         let re = try! NSRegularExpression(pattern: #"^(.+?)--([0-9]+)(?:--(.+))?$"#)

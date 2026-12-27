@@ -137,9 +137,20 @@ import AVFoundation
                 // of segment boundaries. Comparing only t=0 can compare two slates.
                 let verifier=RoutePlan(files)
                 let request=StreamDemand(paths:StudioScene.channels(scene.items),browse:false,positions:false)
-                for offset in [600,1199,1200,1225,2399,2400,2425] where Double(offset)/20 < duration {
+                var checkpoints = Set([600,1199,1200,1225,2399,2400,2425])
+                if ProcessInfo.processInfo.environment["NARU_PUBLIC_REPLAY"] == "1" {
+                    // In this recording the first road frame arrives ~0.958 s
+                    // after time zero. Check both sides of every real file cut.
+                    let segments = files.filter { mediaSource($0.name) == "Road" }.count
+                    for n in 1..<max(1, segments) {
+                        let cut = 1200 * n
+                        checkpoints.formUnion([cut + 18, cut + 20])
+                    }
+                    if segments == 16 { checkpoints.insert(18490) }
+                }
+                for offset in checkpoints.sorted() where Double(offset)/20 < duration {
                     let t=Double(offset)/20
-                    let source=try await verifier.snapshot(at:t,demand:request)
+                    let source=try await verifier.snapshot(at:t,demand:request,neighbors:true)
                     if ProcessInfo.processInfo.environment["NARU_PUBLIC_REPLAY"] == "1" {
                         #expect(source.media.nearestStamp("Road",at:t) != nil)
                     }
@@ -182,6 +193,16 @@ import AVFoundation
             }
             #expect(reader.status == .completed)
             #expect(references.isEmpty)
+            let file=SourceFile(url:output,segment:0,name:output.lastPathComponent)
+            let reopened=try DriveMedia(files:[file],frames:[])
+            #expect(reopened.times.count == count)
+            let timingOK=reopened.times.enumerated().allSatisfy { abs($0.element-Double($0.offset)/20)<0.0001 }
+            #expect(timingOK)
+            for i in [0,count-1,count/2] where i >= 0 {
+                #expect(try reopened.pixelBuffer("Road",at:Double(i)/20) != nil)
+            }
+            #expect(reopened.issues.isEmpty)
+            print("REOPENED",reopened.times.count,"timestamps, sampled first, last and middle")
             return count
         }.value
         print("EXPORTED",result)

@@ -211,7 +211,7 @@ private struct Presentation: @unchecked Sendable {
         }
         if stamp==displayed {
             if worker != nil {supersede()}
-            state.show(stamp.captureNS == nil ? "촬영 시각 미확인" : "")
+            state.show("")
             if clock.playing {
                 if ready.count>scheduled.count {submitReady()}
                 predict(after:stamp,in:drive)
@@ -285,7 +285,7 @@ private struct Presentation: @unchecked Sendable {
         displayed=stamp
         hasImage=true
         if sizeBinding.wrappedValue != frame.size {sizeBinding.wrappedValue=frame.size}
-        state.show(stamp.captureNS == nil ? "촬영 시각 미확인" : "")
+        state.show("")
         #if DEBUG
         LoadMetrics.delivered(source,stamp:stamp,now:clock.time)
         #endif

@@ -8,3 +8,11 @@ ffmpeg -v error -filter_threads 1 -threads 1 -f lavfi \
   -frames:v 401 -an -c:v libx265 -pix_fmt yuv420p -preset ultrafast \
   -x265-params 'log-level=error:info=0:pools=none:frame-threads=1:bframes=0:keyint=20:min-keyint=20:scenecut=0:repeat-headers=1' \
   -f hevc -y Tests/NaruTests/Fixtures/levels.hevc
+
+# B pictures, nonzero media start and a different decode order. The visible
+# pixel value is determined by the presentation sequence, not the packet order.
+ffmpeg -v error -filter_threads 1 -threads 1 -f lavfi \
+  -i 'nullsrc=s=160x96:r=20,geq=lum=32+mod(N*11\,180):cb=128:cr=128' \
+  -frames:v 40 -an -c:v libx265 -pix_fmt yuv420p -preset ultrafast \
+  -x265-params 'log-level=error:info=0:pools=none:frame-threads=1:bframes=3:b-adapt=0:keyint=20:min-keyint=20:scenecut=0' \
+  -tag:v hvc1 -movflags +faststart -y Tests/NaruTests/Fixtures/reordered.mp4

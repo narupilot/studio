@@ -79,9 +79,7 @@ struct OverviewReader:Sendable {
     func scan(publish:@Sendable (DriveData) async -> Void) async throws {
         guard let origin=seed.slices.first?.origin else{return}
         let files=Dictionary(grouping:seed.plan.files,by:\.segment)
-        let logs=files.compactMapValues { group in
-            group.first{$0.name.lowercased().contains("rlog")} ?? group.first{$0.name.lowercased().contains("qlog")}
-        }
+        let logs = files.compactMapValues(CatalogDisk.preferredLog)
         guard logs.count>1,let first=logs.keys.min(),let last=logs.keys.max() else{return}
         let range=viewport
         let timing = selection.cameras || selection.visibleCamera

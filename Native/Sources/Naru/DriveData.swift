@@ -52,10 +52,9 @@ final class DriveData: Sendable {
         let ordered = slices.sorted {$0.id < $1.id}
         self.slices=ordered
         let active = ordered.first {$0.id==focus}
-        activeRange = active.map {max(0,$0.start)...max(0,$0.end)}
         readyTimes = focus != nil
         hasLogs = focus == nil || active != nil
-        pendingSignals = focus == nil
+        pendingSignals = focus == nil || (partial && active != nil)
         canPackets = active?.packets ?? []
         var info=[String:String](), fields=available, positions=[GPSPoint](), frames=[FrameStamp]()
         var columns=history
@@ -81,10 +80,19 @@ final class DriveData: Sendable {
         metadata=info; units=fields; paths=fields.keys.sorted()
         gps=positions.sorted {$0.t < $1.t}
         seriesByPath=columns
-        directory=SignalDirectory(BenchSignal.descriptors(paths,units:fields))
+        // The first camera prefix is never published to the signal browser.
+        // Do not build a second directory or mount a plot for a partial range.
+        directory = partial ? .empty : SignalDirectory(BenchSignal.descriptors(paths,units:fields))
         media=try DriveMedia(files:mediaFiles,frames:frames,sharing:sharing,firstSegment:mediaOrigin,
                              allowEstimates:ordered.isEmpty && focus != nil,partialTiming:partial)
         duration=max(durationHint,media.duration,ordered.map(\.end).max() ?? 0)
+        if !hasLogs, !partial, plan.files.count == 1, duration > 0, !media.times.isEmpty {
+            // A standalone movie owns its whole timeline. There is no next
+            // segment to request whenever the playhead crosses another minute.
+            activeRange = 0...duration
+        } else {
+            activeRange = active.map {max(0,$0.start)...max(0,$0.end)}
+        }
     }
 
     func model(at time:Double) -> [String:[[Double]]] {

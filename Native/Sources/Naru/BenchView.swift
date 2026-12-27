@@ -134,6 +134,15 @@ private struct BenchPanelView: View {
                             Toggle("주행 상태 표시",isOn:Binding(get:{panel.statusHUD==true},set:{model.panels[id]?.statusHUD=$0}))
                         } label:{Text(panel.source).fontWeight(.semibold)}
                         .menuStyle(.borderlessButton).fixedSize().help("카메라와 화면 비율")
+                        if clock.drive?.media.unconfirmedCapture.contains(panel.source) == true {
+                            ViewThatFits(in: .horizontal) {
+                                Label("촬영 시각 미확인", systemImage: "clock.badge.exclamationmark").fixedSize()
+                                Image(systemName: "clock.badge.exclamationmark")
+                            }
+                            .font(.caption).foregroundStyle(.secondary)
+                            .accessibilityElement(children: .ignore).accessibilityLabel("촬영 시각 미확인")
+                            .help("영상의 재생 위치를 사용합니다. 로그와의 촬영 시각 대응은 확인되지 않았습니다.")
+                        }
                     } else {
                         Text(panel.kind.title).font(.system(size:12,weight:.semibold)).lineLimit(1)
                     }
@@ -173,7 +182,10 @@ private struct BenchPanelView: View {
                             if let drive=clock.drive {return drive.units[path] != nil}
                             return BenchSignal.all.contains{$0.path==path}
                         }
-                        if available.isEmpty {
+                        if clock.drive?.hasLogs == false {
+                            Label("주행 로그가 없어 그래프를 표시할 수 없습니다.", systemImage: "waveform.path.ecg")
+                                .font(.callout).foregroundStyle(.secondary).padding(8)
+                        } else if available.isEmpty {
                             ContentUnavailableView("신호 없음", systemImage: "waveform.path.ecg", description: Text("신호 탐색기에서 신호를 추가하세요."))
                         } else {
                             SignalPlot(clock: clock, paths: available)

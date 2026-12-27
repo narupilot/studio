@@ -11,26 +11,26 @@ private struct CatalogSourceSummary: Identifiable, Sendable {
     static func make(_ sources: [SourceFile]) -> [Self] {
         var groups: [String: (Set<Int>, Int)] = [:]
         for source in sources {
-            let name = source.name.lowercased()
             let category: String
-            if name.contains("rlog") { category = "주행 로그" }
-            else if name.contains("qlog") { category = "요약 로그" }
-            else {
+            switch CatalogDisk.logKind(source.name) {
+            case .rlog: category = "주행 로그"
+            case .qlog: category = "요약 로그"
+            case nil:
                 switch mediaSource(source.name) {
                 case "Road": category = "전방 카메라"
                 case "Wide": category = "광각 카메라"
                 case "Driver": category = "운전자 카메라"
                 case "QCamera": category = "저해상도 카메라"
-                default: category = "기타 원본"
+                default: category = CatalogDisk.videos.contains(source.url.pathExtension.lowercased()) ? "영상" : "기타 원본"
                 }
             }
             groups[category, default: ([], 0)].0.insert(source.segment)
             groups[category, default: ([], 0)].1 += 1
         }
-        let order = ["전방 카메라", "광각 카메라", "저해상도 카메라", "운전자 카메라", "주행 로그", "요약 로그", "기타 원본"]
+        let order = ["전방 카메라", "광각 카메라", "저해상도 카메라", "운전자 카메라", "영상", "주행 로그", "요약 로그", "기타 원본"]
         return order.compactMap { name in
             guard let group = groups[name] else { return nil }
-            let icon = name.contains("카메라") ? "video" : name.contains("로그") ? "doc.text" : "doc"
+            let icon = name.contains("카메라") || name == "영상" ? "video" : name.contains("로그") ? "doc.text" : "doc"
             return Self(id: name, icon: icon, segments: group.0.count, files: group.1)
         }
     }

@@ -34,6 +34,58 @@ import Foundation
         #expect(s.clock.panelError == nil && s.error == nil)
     }
 
+    @Test func logRecognitionUsesCompleteSuffixes() {
+        let url = URL(fileURLWithPath: "/naru-synthetic-input")
+        let video = SourceFile(url: url, segment: 2, name: "rlog-clip.mov")
+        let qlog = SourceFile(url: url, segment: 2, name: "2026--2--QLOG.zst")
+        let rlog = SourceFile(url: url, segment: 2, name: "full.rlog.bz2")
+        #expect(CatalogDisk.preferredLog([video]) == nil)
+        #expect(CatalogDisk.preferredLog([video, qlog]) == qlog)
+        #expect(CatalogDisk.preferredLog([qlog, rlog]) == rlog)
+        #expect(CatalogDisk.logKind("rlog") == .rlog)
+        #expect(CatalogDisk.logKind("test.rlog") == .rlog)
+        #expect(CatalogDisk.logKind("drive.qlog.mp4") == nil)
+        #expect(!CatalogDisk.supported("rlog.zst.partial"))
+    }
+
+    @Test func movieStartsFocusedAndRespectsChosenLayout() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let fixtures = Bundle.module.resourceURL!.appendingPathComponent("Fixtures")
+        let input = dir.appendingPathComponent("rlog-dcamera.mp4")
+        try FileManager.default.copyItem(at: fixtures.appendingPathComponent("reordered.mp4"), to: input)
+        let catalog = CatalogModel(live: true, storageURL: dir.appendingPathComponent("library"))
+        let movie = try await catalog.ingest(input, copy: false)
+        let log = dir.appendingPathComponent("trip--0/rlog.zst")
+        try FileManager.default.createDirectory(at: log.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try FileManager.default.copyItem(at: fixtures.appendingPathComponent("0.zst"), to: log)
+        let trip = try await catalog.ingest(log, copy: false)
+        let session = Session(catalog: catalog)
+        session.open(movie)
+        #expect(session.singleVideo && !session.showsSidebar)
+        #expect(session.bench.root.ids.count == 1)
+        let id = try #require(session.bench.root.ids.first)
+        #expect(session.bench.panels[id]?.source == "Driver")
+        await session.preparation?.value
+        #expect(session.clock.drive?.media.unconfirmedCapture == ["Driver"])
+        session.open(trip)
+        #expect(!session.singleVideo && session.showsSidebar)
+        #expect(session.bench.presetIndex == 3)
+        session.bench.preset(4)
+        let custom = session.bench.root
+        session.open(movie)
+        #expect(session.bench.root == custom)
+        session.toggleSidebar()
+        #expect(session.showsSidebar)
+        session.bench.add(.map)
+        let edited = session.bench.root
+        session.open(trip + movie)
+        #expect(session.clock.comparison && session.bench.root == edited && session.bench.dirty)
+        session.space = .library
+        await session.preparation?.value
+    }
+
     @Test func switchAndRecover() {
         let s=Session(catalog:CatalogModel(live:false))
         s.open([2])

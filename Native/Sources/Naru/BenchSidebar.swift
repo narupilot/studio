@@ -120,7 +120,10 @@ struct BenchSidebar: View {
             }
             WorkspaceSearch(prompt:"신호 또는 경로 검색",text:$model.search)
             ScrollView {
-                if !model.search.isEmpty {
+                if clock.drive?.hasLogs == false {
+                    Text("영상만 열었습니다. 신호를 보려면 원본 로그와 영상이 함께 있는 주행 폴더를 가져오세요.")
+                        .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                } else if !model.search.isEmpty {
                     SignalSearch(directory:directory,query:model.search,row:row)
                 } else if directory.fields.isEmpty {
                     if let error=clock.panelError {Text(error).font(.caption)}

@@ -126,6 +126,7 @@ final class DriveMedia: @unchecked Sendable {
     private let files: [String: [Int: SourceFile]]
     private let stateLock = NSLock()
     let stampCount: Int
+    let unconfirmedCapture: Set<String>
     private let stamps: [String: [FrameStamp]]
     private let segmentStamps: [String: [Int: [FrameStamp]]]
     private var storedCoverage: [String: [ClosedRange<Double>]]
@@ -163,7 +164,7 @@ final class DriveMedia: @unchecked Sendable {
         self.partialTiming = partialTiming
         pool = sharing?.pool ?? MediaDecoderPool<MediaDecoder>(limit: 6, open: { try MediaDecoder(url: $0) }, close: { $0.close() })
         var mapped: [String: [Int: SourceFile]] = [:]
-        let videos = input.filter { ["hevc", "h265", "h264", "ts", "mp4", "mov", "m4v"].contains($0.url.pathExtension.lowercased()) }
+        let videos = input.filter { CatalogDisk.videos.contains($0.url.pathExtension.lowercased()) }
         for file in videos {
             let key = mediaSource(file.name) ?? mediaSource(file.url.lastPathComponent) ?? (videos.count == 1 ? "Road" : nil)
             guard let key else { continue }
@@ -172,6 +173,9 @@ final class DriveMedia: @unchecked Sendable {
         }
         files = mapped
         var grouped: [String: [FrameStamp]] = [:]
+        // Only for complete, standalone media. Keys are last sample PTS,
+        // values are the exclusive ends of their respective source files.
+        var presentationEnds: [String: [Double: Double]] = [:]
         var valid = !mapped.isEmpty && !frames.isEmpty && !partialTiming && frames.allSatisfy { $0.captureNS != nil }
         var messages: [String] = []
         var frameIndex: [String: [Int: [FrameStamp]]] = [:]
@@ -186,7 +190,8 @@ final class DriveMedia: @unchecked Sendable {
             for segment in segments.keys.sorted() {
                 try Task.checkCancellation()
                 guard let file = segments[segment] else { continue }
-                var values = (frameIndex[source]?[segment] ?? []).sorted { $0.ordinal < $1.ordinal }
+                var values = frameIndex[source]?[segment] ?? []
+                var movieEnd: Double?
                 // Logged snapshots never open media during initialization.
                 if frames.isEmpty && allowEstimates && segment >= origin {
                     do {
@@ -199,7 +204,9 @@ final class DriveMedia: @unchecked Sendable {
                             values = try pool.withResource(for:file.url) { decoder in
                                 let count = try decoder.totalCount()
                                 let base = decoder.presentationTime(at: 0) ?? 0
-                                return (0..<count).map { ordinal in
+                                movieEnd = decoder.presentationEnd.map { Double(segment - origin) * 60 + $0 }
+                                return try (0..<count).map { ordinal in
+                                    if ordinal.isMultiple(of: 256) { try Task.checkCancellation() }
                                     let local = decoder.presentationTime(at: ordinal).map { $0 - base } ?? Double(ordinal) / 20
                                     return FrameStamp(source: source, segment: segment, ordinal: ordinal,
                                         t: Double(segment - origin) * 60 + max(0, local), frameID: ordinal)
@@ -211,36 +218,58 @@ final class DriveMedia: @unchecked Sendable {
                         messages.append("\(source) · \(segment) · \(error.localizedDescription)")
                     }
                 }
-                let unique = Dictionary(grouping: values, by: \.ordinal)
-                let ordered = unique.values.compactMap { $0.count == 1 ? $0.first : nil }.sorted { $0.ordinal < $1.ordinal }
+                let ordered: [FrameStamp]
+                if frames.isEmpty {
+                    // Standalone samples were emitted in ordinal order above.
+                    ordered = values
+                } else {
+                    let unique = Dictionary(grouping: values, by: \.ordinal)
+                    ordered = unique.values.compactMap { $0.count == 1 ? $0.first : nil }.sorted { $0.ordinal < $1.ordinal }
+                }
                 let increasing = !zip(ordered, ordered.dropFirst()).contains { $0.t >= $1.t }
                 if ordered.count != values.count || !increasing || ordered.isEmpty ||
-                    ordered.map(\.ordinal) != Array(0..<ordered.count) {
+                    ordered.enumerated().contains(where: { $0.offset != $0.element.ordinal }) {
                     valid = false
                     messages.append("\(source) · \(segment) · 로그 프레임 누락 또는 순서 불일치")
                 }
-                if increasing { accepted += ordered }
+                if increasing {
+                    accepted += ordered
+                    if frames.isEmpty, allowEstimates, !partialTiming, let last = ordered.last {
+                        let delta = ordered.dropLast().last.map { last.t - $0.t } ?? 0
+                        let estimate = last.t + ((delta > 0 && delta < 1) ? delta : 1.0 / 20)
+                        let end = movieEnd.flatMap { $0.isFinite && $0 > last.t ? $0 : nil } ?? estimate
+                        presentationEnds[source, default: [:]][last.t] = end
+                    }
+                }
             }
             grouped[source] = accepted.sorted { $0.t < $1.t }
         }
         stamps = grouped
+        unconfirmedCapture = Set(grouped.compactMap { name, samples in
+            samples.contains { $0.captureNS == nil } ? name : nil
+        })
         stampCount = grouped.values.reduce(0) { $0 + $1.count }
         segmentStamps = grouped.mapValues { Dictionary(grouping: $0, by: \.segment) }
-        storedCoverage = grouped.mapValues { Self.intervals($0.map(\.t)) }
+        var coverage: [String: [ClosedRange<Double>]] = [:]
+        var end = 0.0
+        for (source, samples) in grouped {
+            let tails = presentationEnds[source] ?? [:]
+            coverage[source] = Self.intervals(samples.map(\.t)).map { run in
+                // A 20 fps sample at 1.95 is still the displayed picture at
+                // 1.9667 in a 2 s movie. Never extend a logged capture or
+                // invent a sample for a hole inside the file.
+                let exclusive = tails[run.upperBound]
+                end = max(end, exclusive ?? run.upperBound)
+                return run.lowerBound...(exclusive?.nextDown ?? run.upperBound)
+            }
+        }
+        storedCoverage = coverage
+        duration = end
         let reference = ["Road", "Wide", "Driver", "QCamera"].compactMap { grouped[$0] }.first { !$0.isEmpty } ?? []
         times = Array(Set(reference.map(\.t))).sorted()
         let segments=reference.map(\.segment)
         if let a=segments.min(),let b=segments.max(){segmentRange=a...b}
         else {segmentRange=nil}
-        // The end of a movie is exclusive. Keep the last frame when exporting
-        // untimed video, even for a single frame. No estimate enters a log mapping.
-        duration = grouped.values.compactMap { stamps -> Double? in
-            guard let last = stamps.last else {return nil}
-            guard frames.isEmpty, allowEstimates else {return last.t}
-            let previous = stamps.dropLast().last
-            let delta = previous.map { last.t - $0.t } ?? 0
-            return last.t + ((delta > 0 && delta < 1) ? delta : 1.0/20)
-        }.max() ?? 0
         structurallyValid = valid && !reference.isEmpty
         problems = messages
     }
@@ -447,6 +476,7 @@ private final class MediaDecoder {
         if let elementary { return elementary.presentationTime(at: ordinal) }
         return container?.presentationTime(at: ordinal)
     }
+    var presentationEnd: Double? { container?.presentationEnd }
     var hardwareAccelerated: Bool? { elementary?.hardwareAccelerated }
     func close() { elementary?.close() }
 
@@ -471,9 +501,16 @@ private final class MediaDecoder {
         return try container?.pixelBuffer(at: ordinal)
     }
 
+    // Preview, sequential Studio export and playback reuse the same leased
+    // reader. Avoid a fresh asset-image request for every container frame.
+    private static let context = CIContext(options: [.cacheIntermediates: false])
     func image(at ordinal: Int) throws -> CGImage? {
-        if let elementary { return try elementary.image(at: ordinal) }
-        return try container?.image(at: ordinal)
+        guard let pixel = try pixelBuffer(at: ordinal) else { return nil }
+        let ci = CIImage(cvPixelBuffer: pixel)
+        guard let image = Self.context.createCGImage(ci, from: ci.extent) else {
+            throw MediaError.invalid("이미지 변환 실패")
+        }
+        return image
     }
 }
 
@@ -486,69 +523,103 @@ private final class ContainerDecoder {
     private var lastPixelTime = CMTime.invalid
     private static let context = CIContext(options: [.cacheIntermediates: false])
     private let generator: AVAssetImageGenerator
-    private let reader: AVAssetReader
-    private let output: AVAssetReaderTrackOutput
+    private let cursor: (sample: AVSampleCursor, mapping: CMTimeMapping)?
+    private let requiresTransform: Bool
     private var timestamps: [CMTime] = []
-    private var pending: [CMTime] = []
+    private var lastReaderEnd = CMTime.invalid
+    var presentationEnd: Double? {
+        guard finished, let first = timestamps.first else { return nil }
+        let end = cursor.map { CMTimeRangeGetEnd($0.mapping.target) } ?? lastReaderEnd
+        guard end.isNumeric else { return nil }
+        return CMTimeSubtract(end, first).seconds
+    }
     private var finished = false
 
     init(url: URL) throws {
-        let asset = AVURLAsset(url: url)
+        let asset = AVURLAsset(url: url, options: [AVURLAssetPreferPreciseDurationAndTimingKey: true])
         guard let track = asset.tracks(withMediaType: .video).first else { throw MediaError.invalid("비디오 트랙이 없습니다.") }
         self.asset = asset
         self.track = track
-        reader = try AVAssetReader(asset: asset)
-        output = AVAssetReaderTrackOutput(track: track, outputSettings: nil)
-        output.alwaysCopiesSampleData = false
-        guard reader.canAdd(output) else { throw MediaError.invalid("비디오 트랙을 읽을 수 없습니다.") }
-        reader.add(output)
-        guard reader.startReading() else { throw reader.error ?? MediaError.invalid("영상 인덱스를 읽을 수 없습니다.") }
+        requiresTransform = !track.preferredTransform.isIdentity
+        // A cursor addresses the underlying media, while generators and
+        // readers use movie time. Even an untrimmed H.264 file can have a
+        // nonzero media start because of encoder reordering.
+        let edits = track.segments.filter { !$0.isEmpty }
+        if edits.count == 1, let edit = edits.first?.timeMapping,
+           edit.source.start.isNumeric, edit.target.start.isNumeric,
+           edit.source.duration.isNumeric, CMTimeCompare(edit.source.duration, edit.target.duration) == 0,
+           let sample = track.makeSampleCursor(presentationTimeStamp: edit.source.start),
+           CMTimeCompare(sample.presentationTimeStamp, edit.source.start) == 0 {
+            cursor = (sample, edit)
+        } else {
+            cursor = nil
+        }
         generator = AVAssetImageGenerator(asset: asset)
         generator.appliesPreferredTrackTransform = true
         generator.requestedTimeToleranceBefore = .zero
         generator.requestedTimeToleranceAfter = .zero
     }
 
-    deinit {
-        if reader.status == .reading { reader.cancelReading() }
-        pixelReader?.cancelReading()
-    }
+    deinit { pixelReader?.cancelReading() }
 
-    /// Compressed samples arrive in decode order. A decode timestamp is a lower
-    /// bound for subsequent presentation timestamps, so hold reordered samples
-    /// until their position is known. Streams without DTS are sorted at EOF.
+    // B pictures can have earlier PTS than the preceding packet's DTS.
+    // Traverse the sample table in presentation order. This also avoids
+    // fetching the compressed payload just to find the next timestamp.
     func ensure(_ ordinal: Int) throws -> Bool {
         guard ordinal >= 0 else { return false }
-        while timestamps.count <= ordinal && !finished {
-            try Task.checkCancellation()
-            guard let sample = output.copyNextSampleBuffer() else {
-                guard reader.status == .completed else {
-                    throw reader.error ?? MediaError.invalid("영상 샘플을 읽을 수 없습니다.")
+        if !finished && timestamps.count <= ordinal {
+            if let cursor {
+                while timestamps.count <= ordinal {
+                    try Task.checkCancellation()
+                    let pts = cursor.sample.presentationTimeStamp
+                    let edit = cursor.mapping
+                    guard pts.isNumeric else { throw MediaError.invalid("영상 표시 시각이 없습니다.") }
+                    if CMTimeCompare(pts, CMTimeRangeGetEnd(edit.source)) >= 0 { finished = true; break }
+                    let time = CMTimeAdd(CMTimeSubtract(pts, edit.source.start), edit.target.start)
+                    guard time.isNumeric, timestamps.last.map({ CMTimeCompare(time, $0) >= 0 }) ?? true else {
+                        throw MediaError.invalid("영상 표시 시각을 확인할 수 없습니다.")
+                    }
+                    timestamps.append(time)
+                    if cursor.sample.stepInPresentationOrder(byCount: 1) != 1 {
+                        finished = true
+                        break
+                    }
                 }
-                pending.sort { CMTimeCompare($0, $1) < 0 }
-                timestamps.append(contentsOf: pending)
-                pending.removeAll()
+            } else {
+                timestamps = try readPresentationTimes()
                 finished = true
-                break
             }
-            // AVAssetReader may emit an empty format-change buffer before video.
-            guard CMSampleBufferGetNumSamples(sample) > 0 else { continue }
-            let pts = CMSampleBufferGetOutputPresentationTimeStamp(sample)
-            let dts = CMSampleBufferGetOutputDecodeTimeStamp(sample)
-            if pts.isNumeric { pending.append(pts) }
-            if dts.isNumeric {
-                pending.sort { CMTimeCompare($0, $1) < 0 }
-                let ready = pending.prefix { CMTimeCompare($0, dts) <= 0 }
-                if let last = timestamps.last, let first = ready.first, CMTimeCompare(first, last) < 0 {
-                    throw MediaError.invalid("영상 표시 시간이 역순입니다.")
-                }
-                timestamps.append(contentsOf: ready)
-                pending.removeFirst(ready.count)
-            }
-            // Avoid unbounded timestamp accumulation for streams with no DTS.
-            if pending.count > 1_000_000 { throw MediaError.invalid("영상 시간 인덱스 제한 초과") }
         }
         return timestamps.indices.contains(ordinal)
+    }
+
+    // For compound edits or assets without a cursor, use movie-time PTS for one
+    // bounded file. Publish nothing if the read is interrupted or truncated.
+    private func readPresentationTimes() throws -> [CMTime] {
+        let reader = try AVAssetReader(asset: asset)
+        let output = AVAssetReaderTrackOutput(track: track, outputSettings: nil)
+        output.alwaysCopiesSampleData = false
+        guard reader.canAdd(output) else { throw MediaError.invalid("비디오 트랙을 읽을 수 없습니다.") }
+        reader.add(output)
+        guard reader.startReading() else { throw reader.error ?? MediaError.invalid("영상 인덱스를 읽을 수 없습니다.") }
+        defer { if reader.status == .reading { reader.cancelReading() } }
+        var times: [CMTime] = []
+        var lastPTS = CMTime.invalid, lastEnd = CMTime.invalid
+        while let sample = output.copyNextSampleBuffer() {
+            try Task.checkCancellation()
+            guard CMSampleBufferGetNumSamples(sample) > 0 else { continue }
+            let pts = CMSampleBufferGetOutputPresentationTimeStamp(sample)
+            guard pts.isNumeric else { throw MediaError.invalid("영상 표시 시각이 없습니다.") }
+            guard times.count < 1_000_000 else { throw MediaError.invalid("영상 시간 인덱스 제한 초과") }
+            if !lastPTS.isNumeric || CMTimeCompare(pts, lastPTS) > 0 {
+                lastPTS = pts
+                lastEnd = CMTimeAdd(pts, CMSampleBufferGetOutputDuration(sample))
+            }
+            times.append(pts)
+        }
+        guard reader.status == .completed else { throw reader.error ?? MediaError.invalid("영상 샘플을 읽을 수 없습니다.") }
+        lastReaderEnd = lastEnd
+        return times.sorted { CMTimeCompare($0, $1) < 0 }
     }
 
     func totalCount() throws -> Int {
@@ -558,7 +629,9 @@ private final class ContainerDecoder {
 
     func presentationTime(at ordinal: Int) -> Double? {
         guard timestamps.indices.contains(ordinal) else { return nil }
-        return timestamps[ordinal].seconds
+        // Subtract in rational time before conversion. A floating-point
+        // offset can otherwise put a request just beyond the last sample.
+        return CMTimeSubtract(timestamps[ordinal], timestamps[0]).seconds
     }
 
     private func restartPixels(at time: CMTime) throws {
@@ -585,10 +658,14 @@ private final class ContainerDecoder {
         let time = timestamps[ordinal]
         if let cached = pixelCache.first(where: { CMTimeCompare($0.0, time) == 0 }) { return cached.1 }
         // A display transform requires the image generator's orientation handling.
-        if !track.preferredTransform.isIdentity { return try renderedPixel(at: ordinal) }
+        if requiresTransform { return try renderedPixel(at: ordinal) }
         if pixelReader == nil || !lastPixelTime.isNumeric ||
             CMTimeCompare(time, lastPixelTime) < 0 || CMTimeSubtract(time, lastPixelTime).seconds > 1 {
-            try restartPixels(at: time)
+            do { try restartPixels(at: time) }
+            catch {
+                try Task.checkCancellation()
+                return try renderedPixel(at: ordinal)
+            }
         }
         while let output = pixelOutput {
             try Task.checkCancellation()
@@ -609,7 +686,7 @@ private final class ContainerDecoder {
     }
 
     private func renderedPixel(at ordinal: Int) throws -> CVPixelBuffer? {
-        guard let image = try image(at: ordinal) else { return nil }
+        guard let image = try exactImage(at: ordinal) else { return nil }
         var pixel: CVPixelBuffer?
         let attrs: [String: Any] = [kCVPixelBufferIOSurfacePropertiesKey as String: [:]]
         let status = CVPixelBufferCreate(kCFAllocatorDefault, image.width, image.height,
@@ -619,7 +696,7 @@ private final class ContainerDecoder {
         return pixel
     }
 
-    func image(at ordinal: Int) throws -> CGImage? {
+    private func exactImage(at ordinal: Int) throws -> CGImage? {
         guard try ensure(ordinal) else { return nil }
         var actual = CMTime.invalid
         let image = try generator.copyCGImage(at: timestamps[ordinal], actualTime: &actual)
@@ -637,7 +714,6 @@ private final class ElementaryDecoder {
     private let cacheLock = NSLock()
     private var buffers: [Int: CVPixelBuffer] = [:]
     private var next = 0
-    private static let context = CIContext(options: [.cacheIntermediates: false])
     private(set) var hardwareAccelerated: Bool?
 
     init(stream: ElementaryStreamIndex) throws {
@@ -815,14 +891,5 @@ private final class ElementaryDecoder {
             close()
             throw error
         }
-    }
-
-    func image(at ordinal: Int) throws -> CGImage? {
-        guard let pixel = try pixelBuffer(at: ordinal) else { return nil }
-        let ci = CIImage(cvPixelBuffer: pixel)
-        guard let image = Self.context.createCGImage(ci, from: ci.extent) else {
-            throw MediaError.invalid("이미지 변환 실패")
-        }
-        return image
     }
 }

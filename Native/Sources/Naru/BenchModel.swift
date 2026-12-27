@@ -108,12 +108,25 @@ struct BenchSnapshot: Codable {
     init() {
         favorites = defaults.stringArray(forKey: "bench.favorites") ?? []
         recent = defaults.stringArray(forKey: "bench.recent") ?? []
-        preset(0)
+        preset(0, suggested: true)
+    }
+    private var followsSource = true
+    /// Suggest a useful initial layout only while this is still the untouched
+    /// default. Selecting even the same preset explicitly ends automatic changes.
+    func suggest(camera: String?, comparing: Bool = false) {
+        guard followsSource, !dirty, maximized == nil else { followsSource = false; return }
+        let index = comparing ? 2 : (camera == nil ? 3 : 0)
+        if presetIndex != index { preset(index, suggested: true) }
+        if let camera, let id = root.ids.first, panels[id]?.source != camera {
+            panels[id]?.source = camera
+            markClean()
+        }
     }
     private var baseline: BenchSnapshot?
     func markClean() { baseline=BenchSnapshot(root:root,panels:panels) }
     var dirty:Bool { baseline?.root != root || baseline?.panels != panels }
-    func preset(_ index: Int) {
+    func preset(_ index: Int, suggested: Bool = false) {
+        followsSource = suggested
         if index == 5, let data = defaults.data(forKey: "bench.saved"),
            let snap = try? JSONDecoder().decode(BenchSnapshot.self, from: data),
            !snap.root.ids.isEmpty, snap.root.ids.allSatisfy({ snap.panels[$0] != nil }) {
@@ -139,6 +152,7 @@ struct BenchSnapshot: Codable {
     }
     func save() {
         if let data = try? JSONEncoder().encode(BenchSnapshot(root: root, panels: panels)) {
+            followsSource = false
             defaults.set(data, forKey: "bench.saved"); markClean(); notice = "작업 공간을 저장했습니다."
         }
     }

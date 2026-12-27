@@ -44,9 +44,10 @@ enum Space: String, CaseIterable, Identifiable {
     var side: [Space: NavigationSplitViewVisibility] = [:]
     var inspectors: [Space: Bool] = [:]
     var compact=false
+    private(set) var singleVideo = false
     var inspector:Bool { get { inspectors[space] ?? (space != .bench && !compact) } set { inspectors[space] = newValue } }
     func toggleSidebar() {
-        let show = side[space] == .detailOnly || (compact && inspector)
+        let show = !showsSidebar
         side[space] = show ? .all : .detailOnly
         if show && compact {inspector=false}
     }
@@ -55,11 +56,15 @@ enum Space: String, CaseIterable, Identifiable {
     var failSave = false
     var monitor: Any?
     var clean: Bool { studio.clean && space == .studio }
-    var showsSidebar:Bool {!clean && !(compact && inspector) && side[space] != .detailOnly}
+    var showsSidebar:Bool {
+        guard !clean, !(compact && inspector) else { return false }
+        if let choice = side[space] { return choice != .detailOnly }
+        return space != .bench || !singleVideo
+    }
     var showsInspector:Bool {!clean && inspector}
     init(catalog:CatalogModel?=nil) {
         self.catalog=catalog ?? CatalogModel()
-        bench.preset(3)
+        bench.suggest(camera: nil)
         observeRequests()
     }
 
@@ -149,7 +154,11 @@ enum Space: String, CaseIterable, Identifiable {
         clock.comparison=otherPlan != nil
         clock.videoIssue=nil;clock.gpsMissing=false
         opened=ids;title=ids.map{catalog.name($0)}.joined(separator:" ↔ ")
-        if otherPlan != nil {bench.preset(2)}
+        let movie = files.count == 1 && ids.count == 1 ? files.first : nil
+        singleVideo = movie.map { CatalogDisk.videos.contains($0.url.pathExtension.lowercased()) } ?? false
+        if singleVideo, let movie {
+            bench.suggest(camera: mediaSource(movie.name) ?? mediaSource(movie.url.lastPathComponent) ?? "Road")
+        } else {bench.suggest(camera: nil, comparing: otherPlan != nil)}
         var transaction=Transaction(animation:nil)
         transaction.disablesAnimations=true
         withTransaction(transaction){space = .bench}
@@ -247,7 +256,7 @@ enum Space: String, CaseIterable, Identifiable {
         if first && requested==0 && clock.time==0 && !clock.playing,
            let start=data.media.times.first,start>0,start<2 {clock.seek(start)}
         guard !data.partial else {return}
-        if let interval=data.gap ?? data.activeRange,interval.contains(requested) {
+        if (otherPlan == nil || data.hasLogs), let interval=data.gap ?? data.activeRange,interval.contains(requested) {
             window=interval.lowerBound..<interval.upperBound.nextUp
             if !interval.contains(clock.time),clock.time != requested {refresh(force:true);return}
         }
@@ -377,7 +386,7 @@ enum Space: String, CaseIterable, Identifiable {
             clock.setRange(.output,0...clock.duration)
             if clock.duration < 275 { clock.analysis = 0...clock.duration }
             clock.comparison = ids.count > 1
-            if clock.comparison { bench.preset(2) }
+            bench.suggest(camera: nil, comparing: clock.comparison)
         }
         space = .bench
     }

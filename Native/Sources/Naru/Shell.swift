@@ -81,7 +81,7 @@ struct StudioCommands:Commands {
             }
             Divider()
             Button("속성 패널 전환"){s?.inspector.toggle()}.keyboardShortcut("i",modifiers:[.command,.option])
-            Button("DBC 불러오기…"){s?.selectDBC()}.disabled(s?.space != .bench || s?.opened.isEmpty != false)
+            Button("DBC 불러오기…"){s?.selectDBC()}.disabled(s?.space != .bench || s?.opened.isEmpty != false || s?.singleVideo == true)
             Button("패널 최대화 / 복원"){s?.bench.maximize()}.keyboardShortcut(.return).disabled(s?.space != .bench || s?.opened.isEmpty != false)
             Button("전체 화면 미리보기"){s?.preview(full:true)}.disabled(s?.space != .studio || s?.opened.isEmpty != false)
         }
@@ -148,7 +148,9 @@ struct WorkspaceSidebar:View {
                         if !s.opened.isEmpty {
                             Divider()
                             HStack {
-                                Button("DBC 불러오기…"){s.selectDBC()}.help("CAN 신호 정의 불러오기")
+                                if !s.singleVideo {
+                                    Button("DBC 불러오기…"){s.selectDBC()}.help("CAN 신호 정의 불러오기")
+                                }
                                 Spacer()
                                 RouteDetails(session:s).labelStyle(.iconOnly)
                             }.buttonStyle(.borderless).controlSize(.small).padding(10)
@@ -232,7 +234,7 @@ private struct RouteDetailsContent:View {
             }
             Divider()
             if let source=session.dbc {Text(source.lastPathComponent).font(.caption)}
-            Button("DBC 불러오기…"){session.selectDBC()}
+            if !session.singleVideo { Button("DBC 불러오기…"){session.selectDBC()} }
         }.font(.callout).padding(16).frame(width:325)
     }
 }
