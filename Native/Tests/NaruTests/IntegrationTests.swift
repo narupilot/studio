@@ -14,7 +14,7 @@ import AVFoundation
         let id=try #require(ids.first)
         try await catalog.verify(ids)
         let previewURL=try #require(catalog.videoURL(id))
-        let thumbnail=try await CatalogImages.shared.image(previewURL)
+        let thumbnail=try await CatalogImages.image(previewURL)
         #expect(thumbnail != nil && (thumbnail?.width ?? 0)<=480)
         let files=catalog.files(id)
         let plan=RoutePlan(files)
@@ -80,7 +80,7 @@ import AVFoundation
                 let last=try await videoPlan.snapshot(at:expected-0.05,demand:.playback)
                 #expect(last.exactEnd && abs(last.duration-end)<0.001)
                 #expect(last.media.nearestStamp("Road",at:end-0.05)?.captureNS==nil)
-                #expect(try last.media.pixelBuffer("Road",at:end-0.05) != nil)
+                #expect(try await last.media.pixelBuffer("Road",at:end-0.05) != nil)
                 print("STANDALONE",n,end)
             }
         }
@@ -100,7 +100,7 @@ import AVFoundation
             let after=try await plan.snapshot(at:duration-5,demand:.playback)
             #expect(after.activeRange?.contains(duration-5)==true)
             #expect(after.sliceCount<=3 && after.focus != drive.focus)
-            #expect(try after.media.pixelBuffer("Road",at:duration-5) != nil)
+            #expect(try await after.media.pixelBuffer("Road",at:duration-5) != nil)
         }
         let result=try await Task.detached{
             print("MODEL",drive.model(at:middle).count)
@@ -110,14 +110,14 @@ import AVFoundation
                         let stamp=try #require(drive.media.nearestStamp(key,at:middle))
                         print("TIMING",key,(stamp.t-middle)*1000)
                         #expect(abs(stamp.t-middle)<0.1)
-                        let image=try drive.media.frame(key,at:middle)
+                        let image=try await drive.media.frame(key,at:middle)
                         #expect(image != nil)
                     }
                 }
                 try await group.waitForAll()
             }
             for key in cameras {
-                let frame=try drive.media.frame(key,at:middle)
+                let frame=try await drive.media.frame(key,at:middle)
                 print("DECODE",key,frame?.width ?? 0,frame?.height ?? 0)
                 #expect(frame != nil)
             }
@@ -131,7 +131,7 @@ import AVFoundation
             let full=ProcessInfo.processInfo.environment["NARU_FULL_EXPORT"]=="1"
             let interval=full ? 0...duration : middle...(middle+0.5)
             let size=CGSize(width:640,height:360)
-            var references=[0:try scene.image(at:interval.lowerBound,size:size)]
+            var references=[0:try await scene.image(at:interval.lowerBound,size:size)]
             if full {
                 // Independently open the original at interior frames on both sides
                 // of segment boundaries. Comparing only t=0 can compare two slates.
@@ -154,7 +154,7 @@ import AVFoundation
                     if ProcessInfo.processInfo.environment["NARU_PUBLIC_REPLAY"] == "1" {
                         #expect(source.media.nearestStamp("Road",at:t) != nil)
                     }
-                    references[offset]=try StudioScene(items:scene.items,drive:source,duration:duration).image(at:t,size:size)
+                    references[offset]=try await StudioScene(items:scene.items,drive:source,duration:duration).image(at:t,size:size)
                 }
             }
             #expect(references[0]?.width==640)
@@ -199,7 +199,7 @@ import AVFoundation
             let timingOK=reopened.times.enumerated().allSatisfy { abs($0.element-Double($0.offset)/20)<0.0001 }
             #expect(timingOK)
             for i in [0,count-1,count/2] where i >= 0 {
-                #expect(try reopened.pixelBuffer("Road",at:Double(i)/20) != nil)
+                #expect(try await reopened.pixelBuffer("Road",at:Double(i)/20) != nil)
             }
             #expect(reopened.issues.isEmpty)
             print("REOPENED",reopened.times.count,"timestamps, sampled first, last and middle")

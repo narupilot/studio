@@ -57,7 +57,7 @@ import QuartzCore
         let original = try await Task.detached {
             let isolated = try DriveMedia(files: drive.plan.files.filter { $0.segment == stamp.segment },
                                           frames: [stamp], partialTiming: true)
-            guard let buffer = try isolated.pixelBuffer(key, at: stamp.t),
+            guard let buffer = try await isolated.pixelBuffer(key, at: stamp.t),
                   let data = pixels(buffer) else { throw DriveFailure("원본 프레임 대조 실패") }
             return data
         }.value

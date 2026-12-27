@@ -19,7 +19,7 @@ jobs:
           persist-credentials: false
       - name: Compare concurrent asset readers on hosted Apple Silicon
         run: |
-          swiftc -parse-as-library -suppress-warnings Tests/ReadContainers.swift -o "$RUNNER_TEMP/reader"
+          swiftc -parse-as-library -suppress-warnings Sources/Naru/MediaWorkers.swift Tests/ReadContainers.swift -o "$RUNNER_TEMP/reader"
           python3 Tests/read_containers.py "$RUNNER_TEMP/reader"
   native:
     runs-on: macos-26

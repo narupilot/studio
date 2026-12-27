@@ -4,7 +4,7 @@ import AVFoundation
 @testable import Naru
 
 struct ExportSceneTests {
-    @Test func variableMovieHoldsItsPictureWithoutConcealingCaptureGaps() throws {
+    @Test func variableMovieHoldsItsPictureWithoutConcealingCaptureGaps() async throws {
         let url = Bundle.module.resourceURL!.appendingPathComponent("Fixtures/hold.mp4")
         let source = SourceFile(url: url, segment: 0, name: "fcamera.mp4")
         let movie = try DriveMedia(files: [source], frames: [])
@@ -19,7 +19,7 @@ struct ExportSceneTests {
         #expect(movie.successors(of: held, limit: 1) == [next])
         #expect(movie.nearestStamp("Road", at: 1.3) == nil)
         for (t, expected) in [(0.89, 65), (0.9, 76), (0.57, 65)] {
-            let pixel = try #require(try movie.pixelBuffer("Road", at: t))
+            let pixel = try #require(try await movie.pixelBuffer("Road", at: t))
             try #require(CVPixelBufferLockBaseAddress(pixel, .readOnly) == kCVReturnSuccess)
             defer { CVPixelBufferUnlockBaseAddress(pixel, .readOnly) }
             let base = try #require(CVPixelBufferGetBaseAddressOfPlane(pixel, 0))
@@ -48,7 +48,7 @@ struct ExportSceneTests {
         #expect(StudioScene.formattedNumber(-0.0, digits: 4) == "0.0000")
     }
 
-    @Test func reorderedMovieUsesPresentationPixelsAcrossSeeks() throws {
+    @Test func reorderedMovieUsesPresentationPixelsAcrossSeeks() async throws {
         let url = Bundle.module.resourceURL!.appendingPathComponent("Fixtures/reordered.mp4")
         let file = SourceFile(url: url, segment: 0, name: url.lastPathComponent)
         let media = try DriveMedia(files: [file], frames: [])
@@ -64,7 +64,7 @@ struct ExportSceneTests {
         // The source has a two-frame edit offset and reordered B pictures.
         // A timestamp-only check would miss handing the wrong pixels to the layer.
         for i in [0, 1, 3, 21, 4, 39, 0] {
-            let pixel = try #require(try media.pixelBuffer("Road", at: Double(i) / 20))
+            let pixel = try #require(try await media.pixelBuffer("Road", at: Double(i) / 20))
             try #require(CVPixelBufferGetPlaneCount(pixel) == 2)
             try #require(CVPixelBufferLockBaseAddress(pixel, .readOnly) == kCVReturnSuccess)
             defer { CVPixelBufferUnlockBaseAddress(pixel, .readOnly) }
@@ -74,7 +74,7 @@ struct ExportSceneTests {
             #expect(abs(y - (32 + (i * 11) % 180)) <= 4)
         }
         for i in [0, 1, 2, 3, 38, 39] {
-            let frame = try #require(try media.frame("Road", at: Double(i) / 20))
+            let frame = try #require(try await media.frame("Road", at: Double(i) / 20))
             #expect(frame.width == 160 && frame.height == 96)
         }
         #expect(media.issues.isEmpty)
@@ -98,8 +98,8 @@ struct ExportSceneTests {
             let result = try DriveMedia(files: [file], frames: [])
             #expect(result.times.count == 2 * fps)
             let t = Double(2 * fps - 1) / Double(fps)
-            let last = try #require(try result.frame("Road", at: t))
-            let reference = try scene.image(at: 1.95, size: CGSize(width: 320, height: 180))
+            let last = try #require(try await result.frame("Road", at: t))
+            let reference = try await scene.image(at: 1.95, size: CGSize(width: 320, height: 180))
             func brightness(_ frame: CGImage) throws -> Int {
                 let context = try #require(CGContext(data: nil, width: 32, height: 18, bitsPerComponent: 8,
                     bytesPerRow: 32, space: CGColorSpaceCreateDeviceGray(), bitmapInfo: CGImageAlphaInfo.none.rawValue))
@@ -121,10 +121,10 @@ struct ExportSceneTests {
         #expect(StudioMovieExporter.frameCount(for: 0...0.001, fps: 20) == 1)
     }
 
-    @Test func sceneHasFixedDocumentDimensions() throws {
+    @Test func sceneHasFixedDocumentDimensions() async throws {
         let item = StudioItem(name: "제목", path: "", kind: "텍스트")
         let scene = StudioScene(items: [item], drive: nil, duration: 2)
-        let image = try scene.image(at: 0, size: CGSize(width: 160, height: 90))
+        let image = try await scene.image(at: 0, size: CGSize(width: 160, height: 90))
         #expect(image.width == 160)
         #expect(image.height == 90)
         #expect(scene == StudioScene(items: [item], drive: nil, duration: 2))
@@ -151,8 +151,8 @@ struct ExportSceneTests {
         #expect(drive.media.times.count == 5)
         #expect(drive.activeRange == 0...drive.duration)
         #expect(abs(drive.duration - 0.5) < 1e-9)
-        #expect(try drive.media.pixelBuffer("Road", at: 0) != nil)
-        #expect(try drive.media.pixelBuffer("Road", at: 0.4) != nil)
+        #expect(try await drive.media.pixelBuffer("Road", at: 0) != nil)
+        #expect(try await drive.media.pixelBuffer("Road", at: 0.4) != nil)
     }
     @Test func invalidExportPreservesExistingDestination() async throws {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)

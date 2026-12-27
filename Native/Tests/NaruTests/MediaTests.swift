@@ -1,10 +1,64 @@
+import CoreGraphics
 import CoreVideo
 import Foundation
 import Testing
 @testable import Naru
 
+extension DriveMedia {
+    func frame(_ source: String, at time: Double) async throws -> CGImage? {
+        try await MediaWorkers.playback.run { try self.imageForRendering(source, at: time) }
+    }
+}
+
 struct MediaTests {
-    @Test func nativeStreamSeeksToTheRequestedPixels() throws {
+    @Test func concurrentMoviesFreeTheCooperativePool() async throws {
+        // Three simultaneous AVAssetReader reads previously starved a
+        // three-core macOS runner at the very first sample. Exercise both
+        // codecs, more clients than workers, and reverse seeks.
+        let fixtures = Bundle.module.resourceURL!.appendingPathComponent("Fixtures")
+        let count = try await withThrowingTaskGroup(of: Int.self) { group in
+            for i in 0..<6 {
+                group.addTask {
+                    let url = fixtures.appendingPathComponent(i.isMultiple(of: 3) ? "hold.mp4" : "reordered.mp4")
+                    let source = SourceFile(url: url, segment: 0, name: "fcamera.mp4")
+                    let media = try await MediaWorkers.playback.run {
+                        try DriveMedia(files: [source], frames: [])
+                    }
+                    for time in [0.0, 0.9, 0.15] {
+                        let pixel = try #require(try await media.pixelBuffer("Road", at: time))
+                        #expect(CVPixelBufferGetWidth(pixel) == 160)
+                        #expect(CVPixelBufferGetHeight(pixel) == 96)
+                    }
+                    return 1
+                }
+            }
+            var finished = 0
+            for try await value in group { finished += value }
+            return finished
+        }
+        #expect(count == 6)
+    }
+
+    @MainActor @Test func mediaWorkLeavesTheCallerAndPreservesCancellation() async throws {
+        for executor in [MediaWorkers.playback, .thumbnails, .export] {
+            let name = try await executor.run { Thread.current.name }
+            #expect(name?.hasPrefix("naru.") == true)
+            let work = Task {
+                try await executor.run {
+                    withUnsafeCurrentTask { $0?.cancel() }
+                    return Task.isCancelled
+                }
+            }
+            do {
+                _ = try await work.value
+                Issue.record("Cancelled decoder work published a result")
+            } catch is CancellationError {
+                #expect(work.isCancelled)
+            }
+        }
+    }
+
+    @Test func nativeStreamSeeksToTheRequestedPixels() async throws {
         let url = Bundle.module.resourceURL!.appendingPathComponent("Fixtures/levels.hevc")
         let file = SourceFile(url: url, segment: 0, name: "fcamera.hevc")
         let frames = (0...400).map {
@@ -14,7 +68,7 @@ struct MediaTests {
         // A distinct luma at each adjacent frame catches stale pixels even if
         // the renderer was handed the correct timestamp. Cross IDRs both ways.
         for i in [0, 1, 7, 22, 3, 399, 400, 0] {
-            let image = try #require(try media.pixelBuffer("Road", at: frames[i].t))
+            let image = try #require(try await media.pixelBuffer("Road", at: frames[i].t))
             try #require(CVPixelBufferGetPlaneCount(image) == 2)
             try #require(CVPixelBufferLockBaseAddress(image, .readOnly) == kCVReturnSuccess)
             defer { CVPixelBufferUnlockBaseAddress(image, .readOnly) }
@@ -44,40 +98,40 @@ struct MediaTests {
         #expect(media.nearestStamp("Road",at:0.25)==nil)
     }
 
-    @Test func loggedMediaIsOpenedOnlyOnDemand() throws {
+    @Test func loggedMediaIsOpenedOnlyOnDemand() async throws {
         let url = URL(fileURLWithPath: "/missing-naru-test/fcamera.hevc")
         let media = try DriveMedia(files: [SourceFile(url: url, segment: 0, name: "fcamera.hevc")],
             frames: [FrameStamp(source: "Road", segment: 0, ordinal: 0, t: 1, frameID: 1)])
         #expect(!media.synchronized)
         #expect(media.issues.isEmpty)
         #expect(media.coverage["Road"] == [1...1])
-        #expect(try media.frame("Road", at: 0) == nil)
+        #expect(try await media.frame("Road", at: 0) == nil)
         #expect(media.issues.isEmpty)
         do {
-            _ = try media.frame("Road", at: 1)
+            _ = try await media.frame("Road", at: 1)
             Issue.record("Expected the missing source to fail on demand")
         } catch {}
         #expect(!media.issues.isEmpty)
         #expect(!media.synchronized)
     }
 
-    @Test func estimatesCanBeDisabledWithoutOpeningMedia() throws {
+    @Test func estimatesCanBeDisabledWithoutOpeningMedia() async throws {
         let url = URL(fileURLWithPath: "/missing-naru-test/fcamera.hevc")
         let media = try DriveMedia(files: [SourceFile(url: url, segment: 9, name: "fcamera.hevc")],
             frames: [], firstSegment: 4, allowEstimates: false)
         #expect(media.times.isEmpty)
         #expect(media.duration == 0)
         #expect(media.issues.allSatisfy { !$0.contains("실패") })
-        #expect(try media.frame("Road", at: 0) == nil)
+        #expect(try await media.frame("Road", at: 0) == nil)
     }
 
-    @Test func missingSiblingDoesNotReceiveEstimatedStamps() throws {
+    @Test func missingSiblingDoesNotReceiveEstimatedStamps() async throws {
         let road = SourceFile(url: URL(fileURLWithPath: "/missing-naru-test/fcamera.hevc"), segment: 0, name: "fcamera.hevc")
         let wide = SourceFile(url: URL(fileURLWithPath: "/missing-naru-test/ecamera.hevc"), segment: 0, name: "ecamera.hevc")
         let media = try DriveMedia(files: [road, wide],
             frames: [FrameStamp(source: "Road", segment: 0, ordinal: 0, t: 1, frameID: 1)])
         #expect(media.nearestStamp("Wide", at: 1) == nil)
-        #expect(try media.frame("Wide", at: 1) == nil)
+        #expect(try await media.frame("Wide", at: 1) == nil)
         #expect(media.issues.allSatisfy { !$0.contains("실패") })
     }
 }

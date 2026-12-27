@@ -117,14 +117,17 @@ actor RoutePlan {
         let end=try locate(range.upperBound,demand:.bounds)
         return max(ids[0],start-1)...min(ids.last!,max(start,end)+1)
     }
-    func extent() throws -> Double? {
+    func extent() async throws -> Double? {
         try prepare()
         if logs.isEmpty {
             if let standaloneEnd {return standaloneEnd}
             // Only the last original is needed to trim a partial last minute.
             // This runs after first presentation. No capture clock is inferred.
             let first=ids[0],last=ids.last!
-            let lastMedia=try DriveMedia(files:groups[last] ?? [],frames:[],sharing:pool,firstSegment:first)
+            let tail=groups[last] ?? [], currentPool=pool
+            let lastMedia=try await MediaWorkers.playback.run {
+                try DriveMedia(files:tail,frames:[],sharing:currentPool,firstSegment:first)
+            }
             try Task.checkCancellation()
             guard !lastMedia.times.isEmpty else{return nil}
             standaloneEnd=lastMedia.duration
@@ -213,7 +216,7 @@ actor RoutePlan {
         guard let t=window.media.times.first,t<2 else{return}
         await withTaskGroup(of:Void.self) { tasks in
             for source in Set(cameras) {
-                tasks.addTask { _=try? window.media.pixelBuffer(source,at:t) }
+                tasks.addTask { _=try? await window.media.pixelBuffer(source,at:t) }
             }
         }
     }
@@ -236,8 +239,14 @@ actor RoutePlan {
                 try Task.checkCancellation()
             }
             let mediaFiles=[target,target+1].flatMap {groups[$0] ?? []}
-            let drive=try DriveData(plan:self,focus:target,durationHint:standaloneEnd ?? Double(last-first+(target<last ? 1:0))*60,
-                exact:standaloneEnd != nil || target>=last,sharing:pool,comparison:comparison,mediaFiles:mediaFiles,mediaOrigin:first)
+            // A standalone file may need a compressed-sample reader for
+            // compound edits. Never wait for it on the actor's executor.
+            let knownEnd=standaloneEnd, currentPool=pool
+            let drive=try await MediaWorkers.playback.run {
+                try DriveData(plan:self,focus:target,durationHint:knownEnd ?? Double(last-first+(target<last ? 1:0))*60,
+                    exact:knownEnd != nil || target>=last,sharing:currentPool,comparison:comparison,mediaFiles:mediaFiles,mediaOrigin:first)
+            }
+            try Task.checkCancellation()
             if target==last,!drive.media.times.isEmpty {standaloneEnd=drive.duration}
             pool=drive.media
             return drive

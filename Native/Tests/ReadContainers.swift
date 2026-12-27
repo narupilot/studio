@@ -22,7 +22,7 @@ import Foundation
             if i < 10 || i % 5 == 0 { print("stream \(id) requesting \(i)") }
             guard let sample = output.copyNextSampleBuffer(), let pixel = CMSampleBufferGetImageBuffer(sample) else {
                 print("stream \(id) ended \(i), \(String(describing: reader.error))")
-                break
+                throw CocoaError(.fileReadCorruptFile)
             }
             if mode != "discard" {
                 cache.append(pixel)
@@ -48,7 +48,7 @@ import Foundation
                             }
                         }
                     } else {
-                        try read(i,name,mode)
+                        try await MediaWorkers.playback.run { try read(i,name,mode) }
                     }
                 }
             }

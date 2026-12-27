@@ -34,7 +34,7 @@ def sample_tests(root):
 
 
 if __name__ == "__main__":
-    command = ["swift", "test", "--skip-build", "--disable-xctest", "--enable-swift-testing", "--no-parallel"]
+    command = ["swift", "test", "--skip-build", "--disable-xctest", "--enable-swift-testing"]
     with subprocess.Popen(command, start_new_session=True) as child:
         try:
             sys.exit(child.wait(timeout=120))

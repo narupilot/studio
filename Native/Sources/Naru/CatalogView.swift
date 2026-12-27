@@ -26,7 +26,7 @@ import AVFoundation
             requests[url] = request
             task = request.task
         } else {
-            task = Task(priority: .utility) { try? await CatalogImages.shared.image(url) }
+            task = Task(priority: .utility) { try? await CatalogImages.image(url) }
             requests[url] = Request(task: task, users: [user])
         }
         return await withTaskCancellationHandler(operation: {

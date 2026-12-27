@@ -124,7 +124,7 @@ final class MediaDecoderPool<Resource: AnyObject>: @unchecked Sendable {
     }
 }
 
-/// Call frame from a worker thread for playback and export.
+/// Share one read-only timing window and bounded decoder pool across surfaces.
 final class DriveMedia: @unchecked Sendable {
     let duration: Double
     let times: [Double]
@@ -296,15 +296,6 @@ final class DriveMedia: @unchecked Sendable {
         problems = messages
     }
 
-    /// Decode a full-size first image. Raw streams first use a bounded prefix to avoid
-    /// indexing the entire segment for a thumbnail.
-    static func poster(_ file: SourceFile) throws -> CGImage? {
-        try Task.checkCancellation()
-        let decoder = try MediaDecoder(url: file.url)
-        defer { decoder.close() }
-        return try decoder.contains(0) ? decoder.image(at: 0) : nil
-    }
-
     static func intervals(_ input: [Double]) -> [ClosedRange<Double>] {
         guard let first = input.first else { return [] }
         let deltas = zip(input, input.dropFirst()).map { $1 - $0 }.filter { $0 > 0 && $0 < 1 }.sorted()
@@ -449,13 +440,17 @@ final class DriveMedia: @unchecked Sendable {
         }
     }
 
-    func frame(_ source: String, at time: Double) throws -> CGImage? {
+    /// The composition renderer already owns a media worker and a CGContext
+    /// for the duration of a single scene. Do not suspend while drawing.
+    func imageForRendering(_ source: String, at time: Double) throws -> CGImage? {
         try decode(source, at: time) { try $0.image(at: $1) }
     }
 
-    /// Returns the decoder's retained pixel buffer for direct display.
-    func pixelBuffer(_ source: String, at time: Double) throws -> CVPixelBuffer? {
-        try decode(source, at: time) { try $0.pixelBuffer(at: $1) }
+    /// Suspend the caller before taking a decoder lease or waiting on AVFoundation.
+    func pixelBuffer(_ source: String, at time: Double) async throws -> CVPixelBuffer? {
+        try await MediaWorkers.playback.run {
+            try self.decode(source, at: time) { try $0.pixelBuffer(at: $1) }
+        }
     }
 }
 
@@ -470,9 +465,12 @@ struct MediaUnit {
 }
 
 /// Serialize thumbnail work so opening a large gallery cannot spawn a decoder per visible cell.
-actor CatalogImages {
-    static let shared = CatalogImages()
-    func image(_ url: URL) throws -> CGImage? {
+enum CatalogImages {
+    static func image(_ url: URL) async throws -> CGImage? {
+        try await MediaWorkers.thumbnails.run { try makeImage(url) }
+    }
+
+    private static func makeImage(_ url: URL) throws -> CGImage? {
         try Task.checkCancellation()
         let decoder = try MediaDecoder(url:url)
         defer {decoder.close()}
