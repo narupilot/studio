@@ -60,7 +60,9 @@ jobs:
   official:
     needs: native
     if: github.event_name != 'pull_request' && github.repository == 'narupilot/studio' && github.ref == 'refs/heads/main'
-    runs-on: macos-26
+    # Sign the already-tested arm64 ZIP. This job never launches the app.
+    # Reserve Apple Silicon capacity for the build, playback and upgrade tests.
+    runs-on: macos-26-intel
     timeout-minutes: 45
     concurrency: naru-official
     environment: official
