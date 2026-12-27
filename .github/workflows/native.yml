@@ -10,6 +10,17 @@ defaults:
   run:
     working-directory: Native
 jobs:
+  container-test:
+    runs-on: macos-26
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Compare concurrent asset readers on hosted Apple Silicon
+        run: |
+          swiftc -parse-as-library -suppress-warnings Tests/ReadContainers.swift -o "$RUNNER_TEMP/reader"
+          python3 Tests/read_containers.py "$RUNNER_TEMP/reader"
   native:
     runs-on: macos-26
     timeout-minutes: 30
