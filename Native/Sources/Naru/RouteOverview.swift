@@ -5,12 +5,11 @@ import Observation
 /// independently. A viewport pass cannot evict the interactive working set.
 struct OverviewSelection: Equatable, Sendable {
     var paths=Set<String>()
-    var positions=false
     var cameras=false
     // Only piggyback camera timing on a requested viewport scan. A video
     // panel by itself must never start a full route read.
     var visibleCamera=false
-    var empty:Bool {paths.isEmpty && !positions && !cameras}
+    var empty:Bool {paths.isEmpty && !cameras}
 }
 
 struct OverviewDetail: Sendable {
@@ -103,12 +102,12 @@ struct OverviewReader:Sendable {
         guard logs.count>1,let first=logs.keys.min(),let last=logs.keys.max() else{return}
         let range=viewport
         let timing = selection.cameras || selection.visibleCamera
-        let demand=StreamDemand(paths:selection.paths,browse:false,cameras:timing,positions:selection.positions)
+        let demand=StreamDemand(paths:selection.paths,browse:false,cameras:timing,positions:false)
         let dbc=try demand.busPaths.isEmpty ? nil : seed.plan.dbcURL.map{try DBC(url:$0)}
         // Actual first/last mono time, never minute arithmetic, selects the viewport.
         let resolver=RoutePlan(seed.plan.files)
         let span:ClosedRange<Int>
-        if selection.positions || (range.lowerBound==0 && range.upperBound>=seed.duration-0.001) {
+        if range.lowerBound==0 && range.upperBound>=seed.duration-0.001 {
             span=first...last
         } else {
             span=try await resolver.visibleSegments(range,origin:origin)
@@ -133,13 +132,12 @@ struct OverviewReader:Sendable {
                 // A subset is immediately available at the original precision.
                 if part.demand.covers(demand), part.demand != demand || selection.cameras != detail.showsCoverage {
                     let kept=part.samples.filter {selection.paths.contains($0.key)}
-                    let fixes=selection.positions ? part.gps:[]
-                    let cost=kept.values.reduce(fixes.count){$0+$1.count}
+                    let cost=kept.values.reduce(0){$0+$1.count}
                     let updated=OverviewDetail(bins:detail.bins,coverage:timing ? detail.coverage:[:],
                                                 showsCoverage:selection.cameras,cost:cost)
                     parts[part.id]=SegmentSlice(id:part.id,demand:demand,origin:origin,startNS:part.startNS,endNS:part.endNS,
                         complete:true,info:part.info,units:part.units.filter{selection.paths.contains($0.key)},samples:kept,
-                        captures:[],gps:fixes,packets:[],models:[],overview:updated)
+                        captures:[],gps:[],packets:[],models:[],overview:updated)
                     pointCount += cost
                     pruned = true
                 } else {
@@ -196,8 +194,6 @@ struct OverviewReader:Sendable {
                         reduced[key]=points
                     }
                 }
-                let fixes=selection.positions ? piece.gps:[]
-                cost+=fixes.count
                 let total=pointCount - (parts[id]?.overview?.cost ?? 0) + cost
                 if total > budget {
                     failure=DriveFailure("표시할 신호 또는 시간 범위를 줄이세요.")
@@ -216,7 +212,7 @@ struct OverviewReader:Sendable {
                 pointCount=total
                 parts[id]=SegmentSlice(id:id,demand:demand,origin:origin,startNS:piece.startNS,endNS:piece.endNS,
                     complete:true,info:piece.info,units:piece.units.filter{selection.paths.contains($0.key)},samples:reduced,
-                    captures:[],gps:fixes,packets:[],models:[],
+                    captures:[],gps:[],packets:[],models:[],
                     overview:OverviewDetail(bins:bins,coverage:coverage,showsCoverage:selection.cameras,cost:cost))
                 changed = true
             } catch is CancellationError { throw CancellationError() }

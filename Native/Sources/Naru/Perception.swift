@@ -8,6 +8,7 @@ struct LeadPrediction: Sendable, Equatable {
     let probability, offset: Float
     let points: [SIMD3<Float>]  // forward, right, seconds. No interpolated samples.
     var accelerations: [Float] = []
+    var initialDeviation:SIMD2<Float>?
 }
 
 struct RadarTarget: Sendable, Equatable {
@@ -21,7 +22,11 @@ struct RadarTarget: Sendable, Equatable {
     var primary: Bool { slot == 1 }
     func duplicates(_ selected: RadarTarget) -> Bool {
         if let id = selected.track, let track { return id == track }
-        // Do not merge close but distinct hypotheses just because they overlap on screen.
+        // Unmatched leadOne and leadTwo often contain slightly different
+        // estimates of exactly the same car. Never merge different radar IDs.
+        if slot>0 && selected.slot>0 {
+            return abs(distance-selected.distance)<2 && abs(left-selected.left)<1 && abs(speed-selected.speed)<2
+        }
         return distance == selected.distance && left == selected.left && speed == selected.speed
     }
 }
@@ -109,6 +114,7 @@ struct InferenceFrame: Sendable {
     var roadSensor, wideSensor: Int?
     var matchedFrame = false
     var ego: EgoMotion?
+    var modelEgo: EgoMotion?  // reference at the model event, independent of radar latency
     var traffic = [MovingReturn]()
     var leadMotion = [Int:Double]()  // rightward m/s, only for validated track associations
     var lighting = RoadLighting()
@@ -194,7 +200,7 @@ extension DriveData {
     }
 
     func inference(at time: Double, camera: FrameStamp? = nil, adjustment: MountAdjustment = .zero,
-                   movingReturns:Bool = true) -> InferenceFrame {
+                   movingReturns:Bool = false) -> InferenceFrame {
         var result = InferenceFrame()
         guard time.isFinite, time >= 0, time <= duration, let origin=slices.first?.origin,
               time < Double(Int64.max - origin) * 1e-9 else { return result }
@@ -233,6 +239,9 @@ extension DriveData {
         let motionNS = result.radar.flatMap{$0.targets.isEmpty ? nil:$0.ns} ?? displayNS
         if let motion=latest(\.perception.motion,at:motionNS,within:100_000_000,date:\.ns),
            motion.velocity.isFinite && motion.acceleration.isFinite {result.ego=motion}
+        if let timestamp=result.model?.ns,
+           let motion=latest(\.perception.motion,at:timestamp,within:100_000_000,date:\.ns),
+           motion.acceleration.isFinite {result.modelEgo=motion}
         result.lighting=RoadLighting(
             status:history(\.perception.status,through:displayNS,span:1_300_000_000,date:\.ns),
             steering:history(\.perception.steering,through:displayNS,span:1_000_000_000,date:\.ns),

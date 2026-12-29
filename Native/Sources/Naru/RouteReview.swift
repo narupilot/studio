@@ -1,5 +1,6 @@
 #if DEBUG
 import SwiftUI
+import MapKit
 
 @MainActor enum RouteReview {
     static var started = false
@@ -254,7 +255,9 @@ import SwiftUI
             }
             let target:NSWindow
             if let control {
-                guard let popup=ReviewControls.window(containing:control) else {throw DriveFailure("검증할 팝오버 없음")}
+                guard let popup=ReviewControls.window(containing:control) else {
+                    throw DriveFailure("검증할 팝오버 없음 · \(control) · active \(NSApp.isActive)")
+                }
                 target=popup
             } else {target=window}
             target.displayIfNeeded()
@@ -265,7 +268,7 @@ import SwiftUI
                 try command.run()
                 command.waitUntilExit()
                 if command.terminationStatus==0 {break}
-                if attempt==2 {throw DriveFailure("검증 창 캡처 실패")}
+                if attempt==2 {throw DriveFailure("검증 창 캡처 실패 · \(name) · active \(NSApp.isActive) visible \(target.isVisible)")}
                 try await Task.sleep(for:.milliseconds(250))
             }
             print("window",name,target.frame.size,target.backingScaleFactor)
@@ -279,6 +282,106 @@ import SwiftUI
         }
         try await wait("재생 범위"){clock.durationKnown && clock.drive?.partial==false}
         print("duration",clock.duration,"bounds+data reads",await clock.drive!.plan.reads)
+        if let review=env["NARU_TRACE_REVIEW"] {
+            // Exercise the real panel with the pinned public replay only.
+            // Never open a basemap or capture a window for a private route.
+            guard clock.drive?.slices.first?.origin==429_534_365_231_386,
+                  env["NARU_CHECK_CONTROLS"]=="1" else {throw DriveFailure("공개 검증 주행이 필요합니다.")}
+            s.bench.preset(4)
+            clock.setRange(.analysis,50...95)
+            clock.seek(74.45798)
+            try await wait("GPS 및 기기 경로") {
+                !clock.trace.busy && clock.trace.value?.read==3 && settled(clock.time,["Road"])
+            }
+            guard let value=clock.trace.value,value.measured.primary.count==1035,
+                  value.measured.point(at:clock.time) != nil,value.leg(at:clock.time) != nil,
+                  let id=s.bench.root.ids.first(where:{s.bench.panels[$0]?.kind == .map})
+            else {throw DriveFailure("GPS 주행 경로 누락")}
+            s.bench.select(id)
+            if review=="compact" {
+                window.setFrame(.init(x:0,y:0,width:1024,height:640),display:true)
+                try await Task.sleep(for:.milliseconds(450))
+                guard abs(window.frame.width-1024)<2,abs(window.frame.height-640)<2 else {
+                    throw DriveFailure("요청한 작은 창 크기로 전환할 수 없습니다.")
+                }
+            }
+            try await wait("경로 클릭 준비"){ReviewControls.window(containing:"trace.canvas") != nil}
+            func click(_ name:String) async throws {
+                guard ReviewControls.click("trace."+name) else {throw DriveFailure("경로 컨트롤 없음 · "+name)}
+                try await Task.sleep(for:.milliseconds(230))
+            }
+            if review=="apple" {
+                try await click("apple")
+                try await Task.sleep(for:.milliseconds(500))
+                if !ReviewControls.click("trace.allow") {
+                    func find(_ view:NSView?) -> NSButton? {
+                        guard let view else {return nil}
+                        if let button=view as? NSButton,button.title=="지도 표시" {return button}
+                        for child in view.subviews {if let found=find(child){return found}}
+                        return nil
+                    }
+                    guard let sheet=window.attachedSheet,let allow=find(sheet.contentView) else {
+                        throw DriveFailure("지도 사용 동의창 확인 필요")
+                    }
+                    allow.performClick(nil)
+                }
+                try await Task.sleep(for:.seconds(2.2))
+                try await capture("apple")
+                guard ReviewControls.window(containing:"trace.canvas")==nil else {throw DriveFailure("지도 배경을 사용할 수 없습니다.")}
+                func mapView(_ view:NSView?) -> MKMapView? {
+                    guard let view else {return nil}
+                    if let map=view as? MKMapView {return map}
+                    for child in view.subviews {if let map=mapView(child) {return map}}
+                    return nil
+                }
+                let destination=102.5
+                guard let map=mapView(window.contentView),let rect=value.measured.geographicRect,
+                      let p=value.measured.point(at:destination) else {throw DriveFailure("지도의 경로 확인 실패")}
+                let pin=MKMapPoint(x:rect.minX+rect.width*p.x,y:rect.minY+rect.height*p.y)
+                let pos=map.convert(pin.coordinate,toPointTo:map)
+                let tap=ReviewControls.click("trace.appleCanvas",at:{_ in
+                    CGPoint(x:pos.x,y:map.isFlipped ? pos.y:map.bounds.height-pos.y)
+                })
+                guard tap else {throw DriveFailure("Apple 지도 클릭 실패")}
+                try await wait("Apple 지도에서 영상 탐색"){abs(clock.time-destination)<0.75 && settled(clock.time,["Road"])}
+                print("Apple route pick seconds",clock.time)
+            } else {
+                if review=="relative" {
+                    s.bench.panels[id]?.pathMode = .relative
+                    guard value.leg(at:clock.time)?.point(at:clock.time) != nil else {throw DriveFailure("기기 이동 경로 없음")}
+                    try await capture("relative")
+                    return
+                }
+                try await capture("route")
+                if !window.isKeyWindow {window.makeKeyAndOrderFront(nil)}
+                let destination=102.5
+                let tap=ReviewControls.click("trace.canvas",at:{ size in
+                    guard let p=value.measured.point(at:destination) else {return nil}
+                    let target=p.applying(value.measured.transform(size))
+                    print("Review path target",size,target,value.measured.candidates(at:target,size:size))
+                    return target
+                })
+                guard tap else {throw DriveFailure("경로 클릭 실패")}
+                try await Task.sleep(for:.milliseconds(350))
+                print("Review path result",clock.time,"settled",settled(clock.time,["Road"]));fflush(stdout)
+                try await wait("경로에서 영상 탐색"){abs(clock.time-destination)<0.5 && settled(clock.time,["Road"])}
+                print("Route pick seconds",clock.time)
+                if review != "compact" {
+                    try await click("follow")
+                    try await click("zoom")
+                    try await capture("follow")
+                    try await click("fit")
+                }
+            }
+            let snapshotID=value.measured.id
+            clock.setViewport(20...45)
+            try await Task.sleep(for:.milliseconds(250))
+            guard clock.trace.value?.measured.id==snapshotID,!clock.trace.busy else {
+                throw DriveFailure("시간축 확대 시 경로 초기화")
+            }
+            print("Native map review PASS",review)
+            return
+        }
         if env["NARU_INFERENCE_REVIEW"]=="1" || LoadMetrics.checkOverlay {
             // Click only marked controls in our own windows. No global input
             // monitoring or accessibility permissions are required.
@@ -323,6 +426,49 @@ import SwiftUI
                                                            overlay:settings,mount:clock.mount.adjustment)
                     try await capture("paired")
                     return paired
+                }
+                if env["NARU_MODEL_ONLY_REVIEW"]=="1" {
+                    guard clock.drive?.slices.first?.origin==429_534_365_231_386 else {
+                        throw DriveFailure("공개 검증 주행이 필요합니다.")
+                    }
+                    let camera=try await showPair()
+                    guard let model=s.bench.root.ids.last,model != camera else {throw DriveFailure("주행 추론 패널 없음")}
+                    try await press("camera.options")
+                    try await press("camera.modelOnly")
+                    try await wait("모델 차량 표시") {
+                        guard let layers=s.bench.panels[camera]?.activeOverlay?.layers else {return false}
+                        return layers.contains(.modelLeads) && layers.isDisjoint(with:[.leadBars,.primary,.secondary,.traffic])
+                    }
+                    try await capture("camera-controls",control:"camera.modelOnly")
+                    try await press("camera.records")
+                    try await capture("camera-records",control:"leads.close")
+                    try await press("leads.close")
+                    window.makeKeyAndOrderFront(nil)
+                    if ReviewControls.window(containing:"camera.modelOnly") != nil {try await press("camera.options")}
+                    s.bench.panels[model]?.inferenceSettings.layers.formUnion([.primary,.secondary,.traffic,.projections])
+                    try await press("inference.layers")
+                    try await press("inference.modelOnly")
+                    try await wait("버드아이 모델 차량 표시") {
+                        guard let layers=s.bench.panels[model]?.inferenceSettings.layers else {return false}
+                        return layers.contains(.modelLeads) && layers.isDisjoint(with:[.leadBars,.primary,.secondary,.traffic,.projections])
+                    }
+                    try await capture("bird-controls",control:"inference.modelOnly")
+                    window.makeKeyAndOrderFront(nil)
+                    try await press("inference.layers")
+                    try await Task.sleep(for:.milliseconds(350))
+                    guard let drive=clock.drive,let settings=s.bench.panels[camera]?.activeOverlay,
+                          let pic=surface(window.contentView)?.displayed, pic.frameID==1472,
+                          let stamp=drive.media.nearestStamp("Road",at:clock.time),
+                          pic.observations==drive.modelForExposure(stamp)?.leads,
+                          pic.observations?.count==3 else {throw DriveFailure("두 뷰의 원본 후보 불일치")}
+                    try await LoadMetrics.checkPausedFrame(drive,key:"Road",time:clock.time,
+                                                           overlay:settings,mount:clock.mount.adjustment)
+                    try await capture("models")
+                    try await press("inference.records")
+                    try await capture("bird-records",control:"leads.close")
+                    try await press("leads.close")
+                    print("Native model-only review PASS")
+                    return
                 }
                 if !actions {
                     _=try await showPair()
@@ -468,6 +614,7 @@ import SwiftUI
             try await capture("crossing")
             clock.seek(74.45798)
             s.bench.panels[model]?.inferenceSettings.distance=40
+            s.bench.panels[model]?.inferenceSettings.layers.formUnion([.primary,.secondary,.traffic,.projections])
             try await wait("선행차 표시"){surface(window.contentView)?.displayed?.frameID==1472}
             s.inspectors[.bench]=true
             try await capture("layers")

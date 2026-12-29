@@ -4,7 +4,12 @@ struct SamplePoint: Sendable, Equatable {
     let t, value: Double
     var startsRun = false
 }
-struct GPSPoint: Sendable, Equatable { let t,lat,lon:Double }
+struct GPSPoint: Sendable, Equatable {
+    let t,lat,lon:Double
+    var source: PositionSource = .external
+    var breakBefore = false
+    var breakAfter = false
+}
 struct DriveFailure: LocalizedError {
     let message:String
     init(_ message:String){self.message=message}

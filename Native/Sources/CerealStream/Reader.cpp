@@ -157,6 +157,53 @@ struct NaruLog {
             if (!bounds.start || t < bounds.start) bounds.start = t;
             bounds.end = std::max(bounds.end, t);
         }
+        // Feed invalid observations as barriers too. A short loss of fix
+        // cannot be inferred from the spacing of the valid fixes alone.
+        if (sink.position && (event.isGpsLocation() || event.isGpsLocationExternal())) {
+            const bool external = event.isGpsLocationExternal();
+            auto gps = external ? event.getGpsLocationExternal() : event.getGpsLocation();
+            const bool valid = event.getValid() && gps.getHasFix();
+            sink.position(sink.context, t, external ? 1 : 0,
+                          valid ? gps.getLatitude() : NAN, valid ? gps.getLongitude() : NAN);
+        } else if (sink.position && event.isLiveLocationKalmanDEPRECATED()) {
+            auto fix = event.getLiveLocationKalmanDEPRECATED();
+            auto position = fix.getPositionGeodetic();
+            auto values = position.getValue();
+            const bool valid = event.getValid() && fix.getGpsOK() && fix.getInputsOK() &&
+                fix.getStatus() == cereal::LiveLocationKalman::Status::VALID &&
+                position.getValid() && values.size() >= 2;
+            sink.position(sink.context, t, 2, valid ? values[0] : NAN, valid ? values[1] : NAN);
+        }
+        if (sink.travel && event.isDeviceMotion()) {
+            auto motion = event.getDeviceMotion();
+            auto r = motion.getOrientationNED(), v = motion.getVelocityDevice();
+            // Both measurements use the device frame, so the installation
+            // cancels. The filter's yaw reference need not be geographic north.
+            // Integrate this velocity only in a local coordinate system.
+            double east = NAN, north = NAN;
+            if (event.getValid() && motion.getInputsOK() && motion.getSensorsOK() &&
+                motion.getPosenetOK() && r.getValid() && v.getValid() &&
+                std::abs(r.getX()) <= 3.15 && std::abs(r.getY()) <= 1.58 && std::abs(r.getZ()) <= 3.15 &&
+                std::isfinite(r.getZStd()) && r.getZStd() >= 0 &&
+                v.getXStd() >= 0 && v.getXStd() <= 2 && v.getYStd() >= 0 && v.getYStd() <= 2) {
+                const double a = std::cos(r.getX()), b = std::sin(r.getX());
+                const double c = std::cos(r.getY()), d = std::sin(r.getY());
+                const double e = std::cos(r.getZ()), f = std::sin(r.getZ());
+                const double forward = c*v.getX() + d*(b*v.getY() + a*v.getZ());
+                const double right = a*v.getY() - b*v.getZ();
+                north = e*forward - f*right;
+                east = f*forward + e*right;
+            }
+            const uint64_t stamp = motion.getTimestamp();
+            // Older recordings leave timestamp unset. In that case use
+            // logMonoTime. An explicitly stale or future measurement is
+            // a break, never a fresh velocity at publication time.
+            if (stamp && (stamp > uint64_t(t) || uint64_t(t)-stamp > 250000000)) {
+                sink.travel(sink.context, t, NAN, NAN);
+            } else {
+                sink.travel(sink.context, stamp ? int64_t(stamp) : t, east, north);
+            }
+        }
         if (event.getValid()) handle(event, t);
         // A calibration lost or rejected by the device must invalidate the
         // previous ground transform, even though normal invalid events are skipped.
@@ -191,13 +238,6 @@ struct NaruLog {
             case Event::WIDE_ROAD_ENCODE_IDX: camera(1, event.getWideRoadEncodeIdx()); break;
             case Event::CABIN_ENCODE_IDX: camera(2, event.getCabinEncodeIdx()); break;
             case Event::Q_NARROW_ROAD_ENCODE_IDX: camera(3, event.getQNarrowRoadEncodeIdx()); break;
-            case Event::GPS_LOCATION:
-            case Event::GPS_LOCATION_EXTERNAL: {
-                auto gps = event.which() == Event::GPS_LOCATION ? event.getGpsLocation() : event.getGpsLocationExternal();
-                if (sink.position && gps.getHasFix() && std::abs(gps.getLatitude()) <= 90 && std::abs(gps.getLongitude()) <= 180)
-                    sink.position(ctx, t, gps.getLatitude(), gps.getLongitude());
-                break;
-            }
             case Event::INIT_DATA: {
                 if (!sink.meta) break;
                 auto info = event.getInitData();
@@ -373,10 +413,12 @@ struct NaruLog {
                     for (unsigned index=0; index < std::min(leads.size(), 64u); ++index) {
                         auto lead = leads[index];
                         auto x = lead.getX(), y = lead.getY(), times = lead.getT(), accels = lead.getA();
+                        auto xStd = lead.getXStd(), yStd = lead.getYStd();
                         NaruLeadPoint path[64];
                         const unsigned count = std::min({x.size(), y.size(), 64u});
                         for (unsigned i=0; i<count; ++i) {
-                            path[i] = {x[i], y[i], i<times.size() ? times[i] : NAN, i<accels.size() ? accels[i] : NAN};
+                            path[i] = {x[i], y[i], i<times.size() ? times[i] : NAN, i<accels.size() ? accels[i] : NAN,
+                                       i<xStd.size() ? xStd[i] : NAN, i<yStd.size() ? yStd[i] : NAN};
                         }
                         if (count) sink.lead(ctx, int(index), lead.getProb(), lead.getProbTime(), path, count);
                     }
@@ -440,6 +482,11 @@ int naru_read(NaruLog *reader, uint32_t maximum, NaruBounds *bounds, char *error
         }
         *bounds = reader->bounds;
         return 1;
+    } catch (const MissingZstdTail& e) {
+        *bounds = reader->bounds;
+        bounds->truncated = 1;
+        copyError(error, capacity, e.what());
+        return NARU_MISSING_ZSTD_TAIL;
     } catch (const kj::Exception& e) { copyError(error, capacity, e.getDescription().cStr()); }
     catch (const std::exception& e) { copyError(error, capacity, e.what()); }
     catch (...) { copyError(error, capacity, "로그를 읽지 못했습니다."); }

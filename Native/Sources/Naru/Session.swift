@@ -16,6 +16,7 @@ enum Space: String, CaseIterable, Identifiable {
                 clock.pause()
                 refresh()
                 clock.overview.reset()
+                clock.trace.reset()
                 clock.cursor.reset()
             }
             didChangeSpace?()
@@ -66,6 +67,9 @@ enum Space: String, CaseIterable, Identifiable {
     init(catalog:CatalogModel?=nil) {
         self.catalog=catalog ?? CatalogModel()
         bench.suggest(camera: nil)
+        clock.trace.received = { [weak self] plan,hasFix,complete in
+            self?.recordPosition(plan,hasFix:hasFix,complete:complete)
+        }
         observeRequests()
     }
 
@@ -75,13 +79,14 @@ enum Space: String, CaseIterable, Identifiable {
         let space:Space
         let demand:StreamDemand
         let overview:OverviewSelection
+        let trace:Bool
         let range:ClosedRange<Double>
         let playing:Bool
     }
     @ObservationIgnored private var inputs:Inputs?
     private func observeRequests() {
         let next=withObservationTracking {
-            Inputs(space:space,demand:demand,overview:overviewSelection,range:clock.viewport,playing:clock.playing)
+            Inputs(space:space,demand:demand,overview:overviewSelection,trace:needsTrace,range:clock.viewport,playing:clock.playing)
         } onChange: { [weak self] in
             Task { @MainActor [weak self] in self?.observeRequests() }
         }
@@ -89,7 +94,7 @@ enum Space: String, CaseIterable, Identifiable {
         inputs=next
         guard let old,old != next,space != .library else{return}
         if old.space != space || old.demand != next.demand {refresh()}
-        if old.space != space || old.range != next.range || old.overview != next.overview {updateOverview()}
+        if old.space != space || old.range != next.range || old.overview != next.overview || old.trace != next.trace {updateOverview()}
         if !old.playing && next.playing { idlePrefetch?.cancel(); idlePrefetch=nil }
         if old.playing && !next.playing { scheduleIdleRead() }
     }
@@ -135,6 +140,7 @@ enum Space: String, CaseIterable, Identifiable {
         dbc=url
         otherPlan=other.map{RoutePlan($0.files,dbc:url)}
         clock.overview.reset()
+        clock.trace.reset()
         clock.drive=loaded
         refresh(force:true)
     }
@@ -204,19 +210,35 @@ enum Space: String, CaseIterable, Identifiable {
                     view.visibleCamera=true
                 }
                 if p.kind == .graph {view.paths.formUnion(p.paths)}
-                if p.kind == .map {view.positions=true}
             }
         }
         if space != .library && clock.tracksExpanded {
             let tracks=Set(clock.tracks).subtracting(clock.hiddenTracks).subtracting(clock.collapsedTracks)
             if tracks.contains(.speed) {view.paths.insert("carState.vEgo")}
             if tracks.contains(.motion) {view.paths.insert("carState.aEgo")}
-            if tracks.contains(.position) {view.positions=true}
             view.cameras=tracks.contains(.video)
         }
         return view
     }
+    var needsTrace:Bool {
+        if space == .bench && bench.panels.values.contains(where:{
+            $0.kind == .map && (bench.maximized == nil || bench.maximized == $0.id)
+        }) {return true}
+        return space != .library && clock.tracksExpanded && clock.tracks.contains(.position) &&
+            !clock.hiddenTracks.contains(.position) && !clock.collapsedTracks.contains(.position)
+    }
+    private func recordPosition(_ plan:RoutePlan,hasFix:Bool,complete:Bool) {
+        guard plan === clock.drive?.plan,let id=opened.first,let record=catalog.records[id],
+              (hasFix && !record.gps) || (complete && (record.positionChecked != true || record.gps != hasFix))
+        else {return}
+        catalog.recordDetails(id,for:plan.files) {record in
+            record.gps=hasFix
+            if complete {record.positionChecked=true}
+        }
+    }
     func updateOverview() {
+        if !needsTrace {clock.trace.reset()}
+        else if let seed=clock.drive,otherPlan==nil || seed.comparison != nil {clock.trace.request(seed)}
         let selection=overviewSelection
         clock.cursorPaths=space == .bench ? selection.paths:[]
         clock.cursor.inspect(clock.hover,source:clock.drive,paths:clock.cursorPaths)
@@ -265,6 +287,8 @@ enum Space: String, CaseIterable, Identifiable {
         if first && requested==0 && clock.time==0 && !clock.playing,
            let start=data.media.times.first,start>0,start<2 {clock.seek(start)}
         guard !data.partial else {return}
+        if !data.gps.isEmpty {recordPosition(data.plan,hasFix:true,complete:false)}
+        if needsTrace,otherPlan==nil || data.comparison != nil {clock.trace.request(data)}
         if (otherPlan == nil || data.hasLogs), let interval=data.gap ?? data.activeRange,interval.contains(requested) {
             var lower=interval.lowerBound,upper=interval.upperBound.nextUp
             // A reverse scrub into the very start of a loaded log needs the

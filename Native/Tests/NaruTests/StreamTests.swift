@@ -140,6 +140,27 @@ struct StreamTests {
         #expect(data.info["eventCount"]=="18")
     }
 
+    @Test func truncatedZstdOnlyExposesCompleteEventsToMap() throws {
+        let dir=FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at:dir,withIntermediateDirectories:true)
+        defer{try? FileManager.default.removeItem(at:dir)}
+        let data=try Data(contentsOf:file().url)
+        let source=SourceFile(url:dir.appendingPathComponent("rlog.zst"),segment:1,name:"rlog.zst")
+        func read(_ demand:StreamDemand) throws -> SegmentSlice {
+            try LogStream(file:source,origin:nil,demand:demand,dbc:nil).read()
+        }
+        try (data+data.prefix(8)).write(to:source.url)
+        let trace=try read(.routeTrace)
+        #expect(trace.info["eventCount"]=="9" && TracePiece(trace).incomplete)
+        #expect(trace.captures.isEmpty && trace.samples.isEmpty)
+        #expect(throws:DriveFailure.self) {try read(.bounds)}
+        #expect(throws:DriveFailure.self) {try read(.playback)}
+        try data.prefix(8).write(to:source.url)
+        #expect(throws:DriveFailure.self) {try read(.routeTrace)}
+        try (data+Data(repeating:0xff,count:16)).write(to:source.url)
+        #expect(throws:DriveFailure.self) {try read(.routeTrace)}
+    }
+
     @Test func compressedFailureAndPartialMessage() throws {
         let dir=FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at:dir,withIntermediateDirectories:true)

@@ -10,6 +10,12 @@
 #include <stdexcept>
 #include <string>
 
+// A clean EOF in the middle of an otherwise decodable Zstd frame is
+// different from a bad block, failed checksum or filesystem read error.
+struct MissingZstdTail final : std::runtime_error {
+    MissingZstdTail(): std::runtime_error("Zstandard 스트림이 잘렸습니다.") {}
+};
+
 // Only one compressed and one expanded chunk are retained, independent of file size.
 class Input {
     enum { capacity = 128 * 1024 };
@@ -57,7 +63,7 @@ class Input {
             if (!input.size && !need) return 0;
             need = ZSTD_decompressStream(zstd.get(), &output, &input);
             if (ZSTD_isError(need)) throw std::runtime_error(ZSTD_getErrorName(need));
-            if (!input.size && !output.pos && need) throw std::runtime_error("Zstandard 스트림이 잘렸습니다.");
+            if (!input.size && !output.pos && need) throw MissingZstdTail();
         }
         return output.pos;
     }

@@ -209,7 +209,9 @@ private struct BenchPanelView: View {
                     case .can:
                         BenchCANPanel(clock: clock)
                     case .map:
-                        RouteMap(clock:clock).padding(8)
+                        RouteMap(clock:clock,mode:Binding(get:{model.panels[id]?.pathMode ?? .auto},
+                            set:{model.panels[id]?.pathMode=$0}))
+                            .id(clock.drive.map{ObjectIdentifier($0.plan)}).padding(7)
                     }
                     }
                 }

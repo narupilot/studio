@@ -9,7 +9,7 @@ struct CameraOverlay: Codable, Equatable, Sendable {
     var enabled = false
     var layers: Set<InferenceLayer> = [.lanes,.edges,.path,.stop,.leadBars]
     var showWhileInactive = false
-    static let choices: [InferenceLayer] = [.path,.lanes,.edges,.leadBars,.stop,.primary,.secondary,.traffic,.labels,.relativeAcceleration]
+    static let choices: [InferenceLayer] = [.path,.lanes,.edges,.leadBars,.stop,.primary,.secondary,.modelLeads,.traffic,.labels,.relativeAcceleration]
     static func supports(_ source:String) -> Bool {source=="Road" || source=="Wide"}
 }
 
@@ -275,24 +275,23 @@ private struct CameraPainter {
 
         // The contact stays on the road. Its optional readout sits above
         // the reserved vehicle space and never changes the measured point.
-        if !layers.isDisjoint(with:[.primary,.secondary,.traffic]) {
+        if !layers.isDisjoint(with:[.primary,.secondary,.modelLeads,.traffic]) {
             let scale=bounds.height/540
             ctx.saveGState()
             ctx.scaleBy(x:scale,y:scale)
             let area=CGRect(x:0,y:0,width:bounds.width/scale,height:540)
             var labels=RoadLabels(ctx:ctx,area:area)
-            var marks=[(VehiclePath,SensorProjection.VehicleMark)]()
-            for vehicle in frame.vehicles(layers) {
-                let target=vehicle.target
-                guard let road=RoadVertex.interpolate(path,at:target.forward),
-                      let mark=projection.vehicleMark(at:SIMD3(target.forward,target.right,road.z),scale:scale) else {continue}
+            var marks=[(VehicleReadout,SensorProjection.VehicleMark)]()
+            let vehicles=frame.vehicles(layers)
+            for vehicle in frame.readouts(layers,vehicles:vehicles) {
+                guard let road=RoadVertex.interpolate(path,at:vehicle.forward),
+                      let mark=projection.vehicleMark(at:SIMD3(vehicle.forward,vehicle.right,road.z),scale:scale) else {continue}
                 marks.append((vehicle,mark))
                 labels.occupied.append(mark.clearance)
             }
             for (vehicle,mark) in marks {
                 let center=mark.center,half=mark.half
-                let role=vehicle.target.slot
-                let badge=role==1 ? "P":role==2 ? "2":"R?"
+                let role=abs(vehicle.role)
                 let color=CGColor(gray:role==1 ? 1:role==2 ? 0.92:0.85,alpha:1)
                 ctx.saveGState()
                 if vehicle.candidate {ctx.setLineDash(phase:0,lengths:[3,3])}
@@ -306,9 +305,7 @@ private struct CameraPainter {
                 }
                 ctx.restoreGState()
                 painted=true
-                let rows=vehicle.caption(layers)
-                let caption=rows.isEmpty ? badge : badge+" "+rows.joined(separator:"\n")
-                labels.add(caption,above:mark.clearance,color:color,small:vehicle.candidate)
+                labels.add(vehicle.label,above:mark.clearance,color:color,small:vehicle.candidate)
             }
             labels.paint()
             ctx.restoreGState()

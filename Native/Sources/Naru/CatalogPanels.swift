@@ -147,7 +147,7 @@ struct CatalogInspector: View {
                     status("원본 연결", record.connected ? "연결됨" : "연결 끊김", good: record.connected)
                     status("영상", record.video ? "있음" : "확인 필요", good: record.video)
                     status("오디오", record.audio ? "있음" : (record.indexed ? "없음" : "미확인"), good: record.audio)
-                    status("GPS", record.gps ? "기록됨" : (record.indexed ? "유효 위치 없음" : "미확인"), good: record.gps)
+                    status("GPS", record.gps ? "기록됨" : (record.positionChecked == true ? "유효 위치 없음" : "미확인"), good: record.gps)
                     status("무결성", record.integrity.rawValue, good: record.integrity == .verified)
                     if record.integrity == .baseline {
                         Text("현재 파일의 해시를 기준으로 저장했습니다. 다시 검증하면 변경 여부를 확인합니다.")

@@ -36,14 +36,16 @@ struct CameraOverlayControls: View {
     let clock: RouteClock
     let source: String
 
+    @State private var records=false
     private var showVehicles: Bool {
-        !settings.layers.isDisjoint(with:[.primary,.secondary,.traffic])
+        !settings.layers.isDisjoint(with:[.primary,.secondary,.modelLeads,.traffic])
     }
     private func title(_ layer:InferenceLayer) -> String {
         switch layer {
         case .primary: "주 선행차 · P"
         case .secondary: "다른 선행차 · 2"
-        case .traffic: "주변 이동체 추정 · R?"
+        case .modelLeads: "모델 선행차 후보 · M?"
+        case .traffic: "레이더 이동체 추정 · R?"
         case .labels: "거리"
         case .relativeAcceleration: "상대가속도 · Δa"
         default: layer.title
@@ -71,8 +73,10 @@ struct CameraOverlayControls: View {
                         HStack {
                             Text("추가 관측 정보").font(.caption).foregroundStyle(.secondary)
                             Spacer(minLength:0)
+                            Button("모델만") {settings.layers.showModelVehicles()}
+                                .buttonStyle(.link).controlSize(.small).reviewControl("camera.modelOnly")
                             Button("모두 켜기") {
-                                settings.layers.formUnion([.primary,.secondary,.traffic,.labels,.relativeAcceleration])
+                                settings.layers.formUnion([.primary,.secondary,.modelLeads,.traffic,.labels,.relativeAcceleration])
                             }.buttonStyle(.link).controlSize(.small).reviewControl("camera.observations")
                         }
                     }
@@ -83,6 +87,11 @@ struct CameraOverlayControls: View {
                     .disabled((layer == .labels || layer == .relativeAcceleration) && !showVehicles)
                     .accessibilityIdentifier(id).reviewControl(id)
                 }
+            }
+            if settings.enabled && settings.layers.contains(.modelLeads) {
+                Button("기록된 모델 예측과 확률") {records.toggle()}
+                    .buttonStyle(.link).controlSize(.small).reviewControl("camera.records")
+                    .popover(isPresented:$records) {CameraLeadRecordView(clock:clock,source:source)}
             }
             Divider()
             MountButton(clock:clock,source:source)

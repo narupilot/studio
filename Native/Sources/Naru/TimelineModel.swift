@@ -144,6 +144,7 @@ struct RouteMarker: Identifiable, Equatable {
     }
     let mount=RouteMount()
     let overview=RouteOverview()
+    let trace=RouteTraceStore()
     var tracksExpanded=false
     var displayData:DriveData? {overview.primary ?? drive}
     var comparisonData:DriveData? {overview.secondary ?? drive?.comparison}
@@ -210,6 +211,7 @@ struct RouteMarker: Identifiable, Equatable {
     func reset(_ duration: Double) {
         pause()
         overview.reset()
+        trace.reset()
         cursorPaths=[];cursor.reset()
         durationKnown=drive == nil
         self.duration = duration.isFinite ? max(0, duration) : 0

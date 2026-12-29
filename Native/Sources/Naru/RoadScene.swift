@@ -10,6 +10,8 @@ struct RoadPicture: Sendable {
     let detail: String
     let frameID: Int?
     let modelNS: Int64?
+    var observation:String? = nil
+    var observations:[LeadPrediction]?
 }
 
 struct RoadScene: Sendable {
@@ -32,7 +34,10 @@ struct RoadScene: Sendable {
         let plane=RoadPlane(size:size,distance:settings.metres)
         let pixels=RoadPlane(size:CGSize(width:width,height:height),distance:settings.metres)
         let frames=RoadFrames.resolve(drive.media,at:time,source:settings.source)
-        var frame=drive.inference(at:time,camera:frames.reference,adjustment:mount)
+        let hasFusedLead = !settings.layers.isDisjoint(with:[.primary,.secondary])
+        let movingReturns = settings.layers.contains(.traffic) ||
+            (hasFusedLead && !settings.layers.isDisjoint(with:[.movement,.projections]))
+        var frame=drive.inference(at:time,camera:frames.reference,adjustment:mount,movingReturns:movingReturns)
         var background: GroundRenderer.Output?
         var note: String?
         let inputs=settings.source
@@ -65,11 +70,11 @@ struct RoadScene: Sendable {
                 let result=try GroundRenderer.shared.get().draw(road:road,wide:wide,plane:pixels,roadStart:mount.roadStart)
                 background=result
                 if result.source == .wide, frames.road != nil {
-                    frame=drive.inference(at:time,camera:frames.wide,adjustment:mount)
+                    frame=drive.inference(at:time,camera:frames.wide,adjustment:mount,movingReturns:movingReturns)
                 }
                 if result.source != inputs {
                     note=problem ?? "동기화된 두 영상 없음"
-                } else if !frame.matchedFrame && !settings.layers.isDisjoint(with:[.lanes,.path,.edges,.predictions]) {
+                } else if !frame.matchedFrame && !settings.layers.isDisjoint(with:[.lanes,.path,.edges,.predictions,.modelLeads]) {
                     note="일치하는 모델 프레임 없음"
                 }
             } catch {
@@ -80,8 +85,9 @@ struct RoadScene: Sendable {
         if background == nil, !frame.matchedFrame {
             // A log-only panel can use publication time, never substitute a
             // time-neighboring model for an image with a missing frame ID.
-            frame=drive.inference(at:time,adjustment:mount)
-            if frame.model?.lines.isEmpty != false && frame.selected.isEmpty && frame.otherTracks.isEmpty {
+            frame=drive.inference(at:time,adjustment:mount,movingReturns:movingReturns)
+            if frame.model?.lines.isEmpty != false && frame.recordedLeads.isEmpty &&
+               frame.selected.isEmpty && frame.otherTracks.isEmpty {
                 note=note ?? "현재 시각의 추론 데이터 없음"
             } else if frames.reference != nil {
                 note=note ?? "프레임 미확인 · 메시지 시각 기준"
@@ -117,8 +123,10 @@ struct RoadScene: Sendable {
         }
         if settings.layers.contains(.traffic) && !frame.traffic.isEmpty {details.append("추정 이동체 \(frame.traffic.count)개")}
         if settings.layers.contains(.tracks) {details.append("반사점 \(frame.otherTracks.count)개")}
+        let observation=frame.observationSummary(settings.layers)
+        if let observation {details.append(observation)}
         return RoadPicture(image:image,source:actual,note:note,detail:details.joined(separator:" · "),
-                           frameID:stamp?.frameID,modelNS:frame.model?.ns)
+                           frameID:stamp?.frameID,modelNS:frame.model?.ns,observation:observation,observations:frame.model?.leads)
     }
 }
 
@@ -202,7 +210,16 @@ private struct RoadOverlay {
         if layers.contains(.grid) {grid()}
         markings(frame,brush:brush,retain:retain)
         let vehicles=frame.vehicles(layers)
+        let readouts=frame.readouts(layers,vehicles:vehicles)
         var displayed=Set<Int>()
+        if layers.contains(.forecasts) {
+            for value in readouts {
+                guard let prediction=value.model else {continue}
+                displayed.insert(prediction.slot)
+                brush.ribbon(prediction.vertices,limit:plane.distance,longitudinal:true,
+                             visibility:Double(prediction.probability),vehicle:true)
+            }
+        }
         for vehicle in vehicles.reversed() {
             guard vehicle.estimated ? layers.contains(.projections) : layers.contains(.forecasts) else {continue}
             if let slot=vehicle.modelSlot {displayed.insert(slot)}
@@ -221,14 +238,13 @@ private struct RoadOverlay {
         // hypotheses from displacing the measured vehicles' captions.
         let forecasts=layers.contains(.predictions)
             ? predictions(frame.model?.leads ?? [],brush:brush,displayed:displayed) : []
-        let visible=vehicles.map{($0,VehicleGlyph($0.target,plane:plane,
+        let visible=readouts.map{($0,VehicleGlyph(forward:$0.forward,right:$0.right,role:$0.role,plane:plane,
             course:layers.contains(.movement) ? $0.course:nil,acceleration:$0.acceleration))}
             .filter{area.contains($0.1.point)}
         for (_,glyph) in visible {labels.occupied.append(glyph.footprint)}
         for (vehicle,glyph) in visible {
-            let rows=vehicle.caption(layers)
-            if !rows.isEmpty {
-                labels.add(glyph.badge+" "+rows.joined(separator:"\n"),above:glyph.footprint,
+            if vehicle.hasTelemetry {
+                labels.add(vehicle.label,above:glyph.footprint,
                             color:glyph.color,small:vehicle.candidate)
             }
         }

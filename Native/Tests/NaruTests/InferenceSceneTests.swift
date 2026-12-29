@@ -54,10 +54,10 @@ struct InferenceSceneTests {
                               size:.init(width:600,height:500),scale:1).draw()
             }
             let camera=try #require(all.media.nearestStamp("Road",at:t))
-            let scene=all.inference(at:t,camera:camera)
+            let scene=all.inference(at:t,camera:camera,movingReturns:true)
             #expect(scene.radar?.ns==429608896627435)
             #expect(scene.tracks?.ns==429608829695031)
-            let vehicles=scene.vehicles(InferenceSettings().layers)
+            let vehicles=scene.vehicles([.primary,.secondary,.traffic])
             #expect(vehicles.map(\.target.track)==[5286,4952,4773,5906])
             #expect(vehicles.allSatisfy{$0.course != nil && !$0.path.isEmpty})
             let primary=try #require(vehicles.first)
@@ -68,7 +68,7 @@ struct InferenceSceneTests {
             #expect(try #require(second.course)>0)
             #expect(try #require(second.acceleration)<0)
             #expect(try #require(second.relativeAcceleration)>0)
-            let crossing=all.inference(at:71.46,camera:all.media.nearestStamp("Road",at:71.46))
+            let crossing=all.inference(at:71.46,camera:all.media.nearestStamp("Road",at:71.46),movingReturns:true)
             let lateral=try #require(crossing.vehicles([.traffic]).first{$0.target.track==5286})
             #expect(try #require(lateral.course)<(-0.02))
             #expect(try #require(lateral.path.last).y<lateral.target.right)
@@ -81,7 +81,8 @@ struct InferenceSceneTests {
                 let result=try paint(all,time,prerequisite.union([layer]),.diagram)
                 let before=try #require(plain.image.dataProvider?.data) as Data
                 let after=try #require(result.image.dataProvider?.data) as Data
-                #expect(after != before,"Missing overlay \(layer) at \(time)")
+                let changed = after != before
+                #expect(changed,"Missing overlay \(layer) at \(time)")
             }
             for layer in [InferenceLayer.primary,.secondary,.traffic,.tracks,.grid,.path,.predictions] {
                 try check(layer,at:t)

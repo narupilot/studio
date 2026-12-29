@@ -433,7 +433,16 @@ private struct TrackTimelineLane: View {
             Color.primary.opacity(0.018)
             TimelineGrid(axis: axis)
             if !hidden && !collapsed && !(track == .video && clock.videoIssue != nil) {
-                if let drive=clock.displayData {
+                if track == .position,let trace=clock.trace.value {
+                    Canvas {ctx,size in
+                        for span in trace.measured.coverage where span.overlaps(axis.range) {
+                            let x=max(0,axis.x(span.lowerBound))
+                            let end=min(size.width,axis.x(span.upperBound))
+                            ctx.fill(Path(CGRect(x:x,y:6,width:max(1,end-x),height:max(1,size.height-12))),
+                                with:.color(TimelineInk.color(track)))
+                        }
+                    }.accessibilityLabel("유효한 GPS 위치 기록")
+                } else if let drive=track == .position ? clock.drive:clock.displayData {
                     RealTrack(drive:drive,track:track,axis:axis,color:TimelineInk.color(track))
                 }
                 #if DEBUG
@@ -517,8 +526,9 @@ private struct TrackTimelineLane: View {
             if !hidden && !collapsed {
                 if track == .video, let issue = clock.videoIssue {
                     coverageNotice(issue, symbol: "exclamationmark.triangle")
-                } else if track == .position && clock.gpsMissing {
-                    coverageNotice("GPS 데이터 없음", symbol: "location.slash")
+                } else if track == .position && !(clock.trace.value?.hasGPS ?? !clock.gpsMissing) {
+                    if clock.trace.busy {coverageNotice("GPS 확인 중",symbol:"clock")}
+                    else {coverageNotice("유효한 GPS 위치 없음",symbol:"location.slash")}
                 }
             }
             Color.clear

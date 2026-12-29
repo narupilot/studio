@@ -48,6 +48,7 @@ struct CatalogRecord: Identifiable, Codable {
     var indexed: Bool
     var audio: Bool
     var gps: Bool
+    var positionChecked:Bool?
     var video: Bool = true
     var integrity: CatalogIntegrity = .verified
     var sync: CatalogSync = .synced
@@ -329,6 +330,7 @@ struct CatalogRecord: Identifiable, Codable {
             if pending[id] == nil { pending[id] = records[id] }
             guard var r = pending.removeValue(forKey: id) else { continue }
             r.sources.append(probe.source)
+            if CatalogDisk.logKind(probe.source.name) != nil {r.positionChecked=nil}
             if let digest = probe.digest { r.hashes[probe.source.url.path] = digest }
             if let scope = probe.scope, let bookmark = probe.bookmark {
                 newScopes[scope.path] = (scope, bookmark)

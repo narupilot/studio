@@ -295,7 +295,16 @@ struct BenchInspector: View {
                     Text("단위가 같으면 같은 축을 씁니다. 세 번째 단위는 새 그래프로 분리합니다.")
                         .font(.caption).foregroundStyle(.secondary)
                 case .map:
-                    Text("재생 위치에 맞춰 경로를 표시합니다.").font(.caption).foregroundStyle(.secondary)
+                    Text("경로를 클릭하면 해당 시점으로 이동합니다. 여러 번 지난 곳은 이동할 시점을 선택하세요.")
+                        .font(.caption).foregroundStyle(.secondary)
+                    Text("GPS 위치가 없으면 기기 속도와 자세로 계산한 상대 경로를 표시합니다. 오차가 누적되며 위치가 끊기면 새 구간을 시작합니다.")
+                        .font(.caption).foregroundStyle(.secondary)
+                    if let trace=clock.trace.value {
+                        LabeledContent("GPS 기록",value:trace.hasGPS ? "있음":"없음")
+                        LabeledContent("상대 경로",value:"연속 구간 \(trace.legs.count)개")
+                        if !trace.hasGPS && clock.trace.busy {Text("다른 구간 확인 중…").font(.caption)}
+                        if trace.hasGPS {Text("Apple 지도는 패널에서 지도 배경을 켤 때만 연결합니다.").font(.caption).foregroundStyle(.secondary)}
+                    }
                 case .prediction:
                     InferenceInspector(settings:binding(\.inferenceSettings,fallback:.init()),clock:clock)
                 case .can:

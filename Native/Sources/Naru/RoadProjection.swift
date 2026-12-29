@@ -14,7 +14,7 @@ enum RoadSource: String, Codable, CaseIterable {
 }
 
 enum InferenceLayer: String, Codable, CaseIterable {
-    case path, lanes, edges, stop, leadBars, primary, secondary, traffic, forecasts, relativeAcceleration
+    case path, lanes, edges, stop, leadBars, primary, secondary, modelLeads, traffic, forecasts, relativeAcceleration
     case movement, projections, predictions, tracks, labels, grid
     var title: String {
         switch self {
@@ -24,7 +24,8 @@ enum InferenceLayer: String, Codable, CaseIterable {
         case .stop: return "정차 예정선"
         case .leadBars: return "순정 선행차 막대"
         case .primary: return "주 선행차"
-        case .traffic: return "주변 이동체 추정"
+        case .modelLeads: return "모델 선행차 후보"
+        case .traffic: return "레이더 이동체 추정"
         case .forecasts: return "선행차 모델 경로"
         case .movement: return "진행 방향과 가감속"
         case .relativeAcceleration: return "상대가속도"
@@ -41,8 +42,10 @@ enum InferenceLayer: String, Codable, CaseIterable {
 struct InferenceSettings: Codable, Equatable {
     var source: RoadSource = .diagram
     var distance = 40
-    // Raw returns and the multiple time-offset hypotheses are not cars.
-    var layers: Set<InferenceLayer> = Set(InferenceLayer.allCases).subtracting([.predictions,.tracks])
+    // New bird's-eye panels start with the device's recorded model data.
+    // Existing user layouts retain their explicit selections.
+    var layers: Set<InferenceLayer> = [.path,.lanes,.edges,.stop,.modelLeads,.forecasts,
+                                       .movement,.relativeAcceleration,.labels,.grid]
     var showWhileInactive = false
     static let camera = Self(source:.blend,distance:30)
     static let ranges = [10, 15, 20, 30, 40, 60, 100, 150, 200]

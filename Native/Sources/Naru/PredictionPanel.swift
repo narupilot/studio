@@ -17,6 +17,7 @@ struct InferenceControls: View {
                         case .primary: Text("P").accessibilityHidden(true)
                         case .secondary: Text("2").accessibilityHidden(true)
                         case .traffic: Text("R?").accessibilityHidden(true)
+                        case .modelLeads: Text("M?").accessibilityHidden(true)
                         case .relativeAcceleration: Text("Δa  m/s²").accessibilityHidden(true)
                         case .movement: Image(systemName:"location.north.fill").accessibilityHidden(true)
                         case .tracks: Text("○").accessibilityHidden(true)
@@ -27,6 +28,8 @@ struct InferenceControls: View {
                 }.toggleStyle(.checkbox).accessibilityIdentifier("inference."+layer.rawValue).reviewControl("inference."+layer.rawValue)
             }
             Divider()
+            Button("차량은 모델 기록만 보기") {settings.layers.showModelVehicles()}
+                .buttonStyle(.link).controlSize(.small).reviewControl("inference.modelOnly")
             Toggle("제어 해제 중에도 차선과 경로 표시",isOn:$settings.showWhileInactive)
                 .toggleStyle(.checkbox).controlSize(.small)
             HStack {
@@ -50,7 +53,7 @@ struct InferenceInspector: View {
             MountButton(clock:clock,source:settings.source == .wide ? "Wide":"Road")
         }
         InferenceControls(settings:$settings)
-        Text("P와 2는 선행차, R?는 미분류 이동체입니다. 화살표는 진행 방향, 녹색과 빨간색은 해당 차량의 가속과 감속입니다. Δa는 자차 대비 가속도입니다. 점선은 레이더 추정, M은 모델 가설입니다.")
+        Text("P와 2는 기록된 선행차, R?는 레이더 이동체입니다. M?는 모델이 기록한 선행차 후보입니다. 같은 위치의 후보는 한 번만 표시합니다. M 번호는 예측 순서이며 차를 식별하지 않습니다. x는 기기에서 잰 전방 거리, Δa는 자차 대비 가속도입니다.")
             .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
         if settings.source != .diagram {
             Text("전방 노면을 평면으로 펼칩니다. 카메라 밖은 비어 있고, 차량 등 높이가 있는 물체와 광각 가장자리는 늘어질 수 있습니다.")
@@ -64,6 +67,7 @@ struct PredictionPanel: View {
     @Binding var settings: InferenceSettings
     @State private var options=false
     @State private var status=RoadStatus()
+    @State private var details=false
 
     var body: some View {
         VStack(spacing:0) {
@@ -100,6 +104,9 @@ struct PredictionPanel: View {
                     }
                     if let note=status.note {
                         Text(note).lineLimit(1).help(note)
+                    } else if let observation=status.observation {
+                        Spacer(minLength:0)
+                        Text(observation).lineLimit(1).help(observation)
                     } else {
                         Spacer(minLength:0)
                         ViewThatFits(in:.horizontal) {
@@ -113,6 +120,12 @@ struct PredictionPanel: View {
                         }
                     }
                     Spacer(minLength:0)
+                    if !settings.layers.isDisjoint(with:[.modelLeads,.predictions]) {
+                        Button {details.toggle()} label: {Image(systemName:"info.circle")}
+                            .buttonStyle(.borderless).help("기록된 모델 예측과 확률")
+                            .accessibilityLabel("기록된 모델 예측과 확률").reviewControl("inference.records")
+                            .popover(isPresented:$details) {LeadRecordView(leads:status.observations)}
+                    }
                 }.frame(height:21).padding(.horizontal,8).font(.caption).foregroundStyle(.secondary)
             } else {
                 ContentUnavailableView("주행 기록 없음",systemImage:"road.lanes")
@@ -125,6 +138,8 @@ struct PredictionPanel: View {
     var note:String?
     var source:RoadSource?
     var error:String?
+    var observation:String?
+    var observations:[LeadPrediction]?
 }
 
 private struct RoadHost: NSViewRepresentable {
@@ -201,6 +216,8 @@ private struct RoadHost: NSViewRepresentable {
         if let old=previous {
             if old.epoch != clock.discontinuity || old.scene.drive.plan !== drive.plan {
                 work?.cancel()
+                status.observations=nil
+                status.observation=nil
                 CATransaction.begin();CATransaction.setDisableActions(true)
                 image.contents=nil
                 CATransaction.commit()
@@ -237,12 +254,16 @@ private struct RoadHost: NSViewRepresentable {
                 if self.toolTip != picture.detail { self.toolTip=picture.detail }
                 if self.status.source != picture.source {self.status.source=picture.source}
                 if self.status.note != picture.note {self.status.note=picture.note}
+                if self.status.observation != picture.observation {self.status.observation=picture.observation}
+                self.status.observations=picture.observations
                 if self.status.error != nil {self.status.error=nil}
                 #if DEBUG
                 self.displayed=picture;self.rendered += 1
                 #endif
             case .failure(let error):
                 self.image.contents=nil
+                self.status.observations=nil
+                self.status.observation=nil
                 self.status.error=error.localizedDescription
             }
         }

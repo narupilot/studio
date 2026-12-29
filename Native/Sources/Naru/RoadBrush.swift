@@ -101,21 +101,23 @@ struct VehicleGlyph {
     let role:Int
     let course:Double?
     let acceleration:Double?
-    var color:CGColor { CGColor(gray:role==1 ? 1 : role==2 ? 0.92:0.84,alpha:1) }
+    var color:CGColor { CGColor(gray:abs(role)==1 ? 1 : abs(role)==2 ? 0.92:0.84,alpha:1) }
     var footprint:CGRect {
         let tip=course==nil ? 1.04:1.52
         return CGRect(x:-width*0.54,y:-width*tip,width:width*1.08,height:width*(tip+0.96))
             .applying(CGAffineTransform(rotationAngle:course ?? 0))
             .offsetBy(dx:point.x,dy:point.y)
     }
-    var badge:String {role==1 ? "P" : role==2 ? "2" : "R?"}
-
     init(_ target:RadarTarget,plane:RoadPlane,course:Double?=nil,acceleration:Double?=nil) {
+        self.init(forward:target.forward,right:target.right,role:target.slot,plane:plane,
+                  course:course,acceleration:acceleration)
+    }
+    init(forward:Double,right:Double,role:Int,plane:RoadPlane,course:Double?,acceleration:Double?) {
         self.course=course.flatMap{$0.isFinite ? $0:nil}
         self.acceleration=acceleration.flatMap{$0.isFinite ? $0:nil}
-        point=plane.point(forward:target.forward,right:target.right)
-        width=max(target.slot==0 ? 10:13,min(56,1.8*plane.scale))
-        role=target.slot
+        point=plane.point(forward:forward,right:right)
+        width=max(role<=0 ? 10:13,min(56,1.8*plane.scale))
+        self.role=role
     }
 
     // One flat body and a single slightly darker tone for all glazing.
@@ -170,7 +172,7 @@ struct VehicleGlyph {
             ctx.addLine(to:CGPoint(x:-8,y:-20.5))
             ctx.closePath();ctx.fillPath()
         }
-        let gray:CGFloat=role==1 ? 0.86 : role==2 ? 0.68:0.51
+        let gray:CGFloat=abs(role)==1 ? 0.86 : abs(role)==2 ? 0.68:0.51
         ctx.setFillColor(CGColor(gray:gray,alpha:1))
         ctx.addPath(Self.silhouette);ctx.fillPath()
         ctx.setFillColor(CGColor(gray:gray-0.155,alpha:1))

@@ -39,13 +39,19 @@ private struct ReviewControlAnchor: NSViewRepresentable {
             return anchor(id,in:root)?.window === window
         }
     }
-    static func click(_ id:String, input:String? = nil) -> Bool {
+    static func click(_ id:String, input:String? = nil, at location:((CGSize)->CGPoint?)? = nil) -> Bool {
         for window in NSApp.windows where window.isVisible {
             guard let root = window.contentView, let anchor = anchor(id,in:root), anchor.window === window else { continue }
             let visible = anchor.visibleRect.intersection(anchor.bounds)
             guard !visible.isNull, !visible.isEmpty else { continue }
             let x = id.hasPrefix("inference.") ? visible.minX+min(8,visible.width/2) : visible.midX
-            let point = anchor.convert(NSPoint(x:x, y:visible.midY), to:nil)
+            var local=NSPoint(x:x,y:visible.midY)
+            if let location {
+                guard let p=location(anchor.bounds.size) else {continue}
+                local=NSPoint(x:p.x,y:anchor.isFlipped ? p.y:anchor.bounds.height-p.y)
+                guard visible.contains(local) else {continue}
+            }
+            let point = anchor.convert(local, to:nil)
             guard root.bounds.contains(root.convert(point,from:nil)) else { continue }
             if let input {
                 guard let editor=window.firstResponder as? NSTextView,editor.isFieldEditor else {continue}

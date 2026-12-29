@@ -13,6 +13,7 @@ struct StreamDemand: Sendable, Equatable {
     // Studio charts require an exact pre-roll even when seeking into a new
     // segment. This is a window requirement, not a different decoded column.
     var traceSeconds: Double = 0
+    static let routeTrace = StreamDemand(browse:false,cameras:false,positions:true)
     static let timing = StreamDemand(browse: false)
     static let bounds = StreamDemand(browse: false, cameras: false, positions: false)
     static let playback = StreamDemand(paths: ["carState.vEgo", "carState.aEgo"])
@@ -63,6 +64,7 @@ struct SegmentSlice: Sendable {
     let gps: [GPSPoint]
     let packets: [CANPacket]
     let models: [ModelSample]
+    var travel = [TravelSample]()
     var perception = PerceptionIndex()
     // Only overview slices carry a display resolution. They are never used as
     // original measurements, including when reusing an overlapping viewport.
@@ -86,7 +88,8 @@ final class LogStream {
     private var units = [String:String]()
     private var signals = [String:[(Int64, Double)]]()
     private var frames = [Capture]()
-    private var fixes = [(Int64, Double, Double)]()
+    private var fixes = [PositionReading]()
+    private var travel = [TravelReading]()
     private var packets = [(Int64, CANPacket)]()
     private var models = [ModelSample]()
     private var perception = PerceptionIndex()
@@ -121,10 +124,16 @@ final class LogStream {
             }
         }
         if demand.positions {
-            output.position = { ctx, ts, lat, lon in
+            output.position = { ctx, ts, kind, lat, lon in
                 let stream = LogStream.owner(ctx)
                 guard stream.fixes.count < 100_000 else {stream.overflow = true; return}
-                stream.fixes.append((ts,lat,lon))
+                guard let source=PositionSource(rawValue:Int(kind)) else {return}
+                stream.fixes.append(PositionReading(ns:ts,source:source,lat:lat,lon:lon))
+            }
+            output.travel = { ctx, ts, east, north in
+                let stream=LogStream.owner(ctx)
+                guard stream.travel.count < 64_000 else {stream.overflow=true;return}
+                stream.travel.append(TravelReading(ns:ts,velocity:SIMD2(east,north)))
             }
         }
         if demand.browse {
@@ -209,8 +218,10 @@ final class LogStream {
                     path.append(SIMD3(point.x,point.y,point.time))
                     if acceleration.count+1 == path.count && point.acceleration.isFinite {acceleration.append(point.acceleration)}
                 }
+                let sigma=SIMD2(points[0].xStd,points[0].yStd)
+                let known=sigma.x.isFinite && sigma.y.isFinite && sigma.x>=0 && sigma.y>=0
                 let lead=LeadPrediction(slot:Int(slot), probability:probability, offset:offset,
-                                        points:path,accelerations:acceleration)
+                                        points:path,accelerations:acceleration,initialDeviation:known ? sigma:nil)
                 stream.models[stream.models.count-1].leads.append(lead)
             }
             output.radar = { ctx, ns, modelNS, selected, targets, count in
@@ -293,13 +304,18 @@ final class LogStream {
         while !complete {
             try Task.checkCancellation()
             let state = naru_read(reader, 512, &bounds, &error, 512)
-            guard state >= 0 else {throw DriveFailure(String(cString:error))}
+            // Only the position-only map scan may show complete messages
+            // preceding a missing Zstd tail. Never promote this to a good
+            // source, a media index, a chart, an analysis or an export.
+            let partialTrace = state == NARU_MISSING_ZSTD_TAIL &&
+                demand == .routeTrace && bounds.count > 0 && target == nil
+            guard state >= 0 || partialTrace else {throw DriveFailure(String(cString:error))}
             if overflow {throw DriveFailure("현재 구간의 데이터 한도를 넘었습니다. 표시할 신호 수를 줄이세요.")}
             // Freeze the route origin at the first nonempty batch, identically
             // for prefixes, full scans, analysis and export. Subsequent late
             // events keep their original (possibly negative) relative times.
             if reference == nil && bounds.start > 0 { reference = bounds.start }
-            complete = state == 0
+            complete = state == 0 || partialTrace
             if let target, bounds.start > 0, Double(bounds.end - (reference ?? bounds.start)) * 1e-9 >= target {break}
         }
         try Task.checkCancellation()
@@ -325,8 +341,8 @@ final class LogStream {
         if demand.model { index.index(orderedModels) }
         return SegmentSlice(id:id,demand:demand,origin:base,startNS:bounds.start,endNS:bounds.end,
             complete:complete, info:info, units:units, samples:series, captures:frames,
-            gps:fixes.map { GPSPoint(t:seconds($0.0),lat:$0.1,lon:$0.2) },
+            gps:PositionReading.route(fixes,origin:base),
             packets:orderedPackets.map { time,p in CANPacket(t:seconds(time),sent:p.sent,bus:p.bus,address:p.address,data:p.data) },
-            models:orderedModels,perception:index)
+            models:orderedModels,travel:TravelReading.route(travel,origin:base),perception:index)
     }
 }

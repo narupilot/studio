@@ -40,6 +40,7 @@ struct BenchPanel: Codable, Identifiable, Equatable {
     // Optional storage keeps 0.3.0 saved layouts decodable.
     var inference: InferenceSettings?
     var birdsEye: Bool?
+    var pathMode:PathMode?
     var cameraOverlay: CameraOverlay?
     var overlays: CameraOverlay {
         get {cameraOverlay ?? CameraOverlay()}
