@@ -69,6 +69,32 @@ struct RoadTint: Equatable {
         return RoadTint(rgb:SIMD3(floor(rgb.x*255),floor(rgb.y*255),floor(rgb.z*255)),alpha:floor(255*opacity))
     }
 
+    /// Shared Mici palette. Bird's-eye uses normalized forward distance,
+    /// while the camera view evaluates stops at projected sensor rows.
+    static func gradient(_ visible: [RoadVertex], longitudinal: Bool?,
+                         progress: (RoadVertex) -> Double?) -> CGGradient? {
+        var stops=[CGFloat](), colors=[CGColor]()
+        if longitudinal == false {
+            stops=[0,0.5,1]
+            colors=[RoadTint(rgb:SIMD3(13,248,122),alpha:102).color,
+                    RoadTint(rgb:SIMD3(114,255,92),alpha:89).color,
+                    RoadTint(rgb:SIMD3(114,255,92),alpha:0).color]
+        } else if longitudinal == true {
+            var index=0
+            while index<visible.count {
+                let v=visible[index]
+                guard let a=v.acceleration else {break}
+                guard let fraction=progress(v), (0...1).contains(fraction),
+                      stops.last.map({fraction>$0}) ?? true else {index+=1;continue}
+                stops.append(fraction)
+                colors.append(RoadTint.acceleration(a,fraction:fraction).color)
+                index += (index+2<visible.count && visible.count>6) ? 2:1
+            }
+        }
+        guard colors.count>1 else {return nil}
+        return CGGradient(colorsSpace:CGColorSpace(name:CGColorSpace.sRGB),colors:colors as CFArray,locations:stops)
+    }
+
     // Blend through the shortest HSV arc to Mici orange (255,115,0).
     // All possible starting colours are a blend of grey and (0,255,64).
     static func torqueColor(_ rgb:SIMD3<Double>, amount:Double) -> SIMD3<Double> {

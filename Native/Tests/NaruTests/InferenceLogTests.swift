@@ -75,6 +75,58 @@ struct InferenceLogTests {
         #expect(!drive.inference(at: 0.02, camera: unknown).matchedFrame)
     }
 
+    // The recorded fixture contains telemetry only. Add a pair of matching
+    // capture announcements, without creating fake media or decoding files.
+    @Test func sensorOverlayRequiresExactOriginalAndValidEvidence() throws {
+        let (s, original)=try read()
+        let cameras=["fcamera.hevc","ecamera.hevc"].map {
+            SourceFile(url:URL(fileURLWithPath:"/fixture/"+$0),segment:0,name:$0)
+        }
+        func window(_ files:[SourceFile], frame:Int=101, time:Int64=10_020_000_000,
+                    complete:Bool=true, calibration:[RoadCalibration]?=nil) throws -> DriveData {
+            let stamps=[frame,202].enumerated().map {i,id in
+                Capture(camera:i,segment:0,ordinal:0,frameID:id,published:time+1,sof:time,eof:time+1)
+            }
+            var facts=s.perception
+            if let calibration {facts.calibration=calibration}
+            let input=SegmentSlice(id:0,demand:s.demand,origin:s.origin,startNS:s.startNS,endNS:s.endNS,
+                                   complete:complete,info:s.info,units:[:],samples:[:],captures:stamps,
+                                   gps:[],packets:[],models:s.models,perception:facts)
+            return try DriveData(plan:original.plan,slices:[input],focus:0,exact:true,mediaFiles:files)
+        }
+        let d=try window(cameras)
+        let config=CameraOverlay(enabled:true,layers:[.path],showWhileInactive:true)
+        func render(_ data:DriveData, _ camera:String="Road", _ options:CameraOverlay?=nil) throws -> CameraInk {
+            let stamp=try #require(data.media.nearestStamp(camera,at:0.020))
+            return try CameraInk.render(options ?? config,drive:data,stamp:stamp,width:1928,height:1208,mount:.zero)
+        }
+        for camera in ["Road","Wide"] {
+            let result=try render(d,camera)
+            #expect(result.image?.width==1928 && result.image?.height==1208)
+            #expect(result.modelNS==10_030_000_000 && result.calibrationNS==10_010_000_000)
+            #expect(try render(d,camera,.init()).image==nil)
+            #expect(try render(d,camera,.init(enabled:true,layers:[])).image==nil)
+        }
+        let before=try #require(s.perception.calibration.first)
+        let noWide=RoadCalibration(ns:before.ns,rotation:before.rotation,wideRotation:nil,height:before.height)
+        let one=try window(cameras,calibration:[noWide])
+        #expect(try render(one).image != nil)
+        #expect(try render(one,"Wide").note?.contains("광각")==true)
+        let unknown=try window(cameras,frame:42)
+        #expect(try render(unknown).note?.contains("모델")==true)
+        let future=RoadCalibration(ns:10_020_000_001,rotation:.zero,wideRotation:.zero,height:1.4)
+        let stale=RoadCalibration(ns:8_019_999_999,rotation:.zero,wideRotation:.zero,height:1.4)
+        let tooOld=try window(cameras,calibration:[stale,future])
+        #expect(try render(tooOld).note?.contains("보정값")==true)
+        let waiting=try window(cameras,complete:false)
+        #expect(try render(waiting).note?.contains("준비")==true)
+        #expect(!d.preservesProjection(of:waiting,at:0.020,source:"Road"))
+        #expect(!d.preservesProjection(of:unknown,at:0.020,source:"Road"))
+        #expect(try d.preservesProjection(of:window(cameras),at:0.020,source:"Road"))
+        let movie=SourceFile(url:URL(fileURLWithPath:"/fixture/fcamera.mov"),segment:0,name:"fcamera.mov")
+        #expect(try render(window([movie])).note?.contains("원본")==true)
+    }
+
     @Test func modelDemandIsRequired() throws {
         let (slice, _) = try read(model: false)
         #expect(slice.models.isEmpty)

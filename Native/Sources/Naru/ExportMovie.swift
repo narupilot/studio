@@ -124,7 +124,7 @@ enum StudioMovieExporter {
             let time = settings.range.lowerBound + Double(frame)/Double(settings.fps)
             if let plan, loaded?.contains(time) != true {
                 let window=try await plan.snapshot(at:time,demand:demand,neighbors:true)
-                current=StudioScene(items:scene.items,drive:window,duration:scene.duration)
+                current=StudioScene(items:scene.items,drive:window,duration:scene.duration,mount:scene.mount)
                 if let active=window.activeRange,active.contains(time) {loaded=active}
                 else if !window.hasLogs {loaded=time...max(time,floor(time/60)*60+60-0.000001)}
                 else {loaded=time...max(time,min(time+0.5,window.media.times.first(where:{$0>time}) ?? time+0.5))}
@@ -197,6 +197,10 @@ struct ExportSheet: View {
                 TextField("시작 (초)", value: $start, format: .number.precision(.fractionLength(0...3)))
                 TextField("끝 (초)", value: $end, format: .number.precision(.fractionLength(0...3)))
             }
+            if model.items.contains(where:{$0.visible && $0.activeOverlay != nil}) {
+                Text("촬영 시각, 모델 또는 장착 보정을 확인할 수 없는 프레임은 카메라 오버레이 없이 저장합니다.")
+                    .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
+            }
             if !valid { Text("주행 길이 안에서 시작과 끝 시간을 지정하세요.").foregroundStyle(.orange).font(.caption) }
             if let issue { Text(issue).foregroundStyle(.red).font(.caption) }
             HStack {
@@ -227,7 +231,7 @@ struct ExportSheet: View {
             issue = "기존 파일은 덮어쓰지 않습니다. 새 파일 이름을 선택하세요."
             return
         }
-        let scene = StudioScene(items: model.items, drive: clock.drive, duration: clock.duration)
+        let scene = StudioScene(items: model.items, drive: clock.drive, duration: clock.duration, mount:clock.mount.adjustment)
         let settings = StudioMovieSettings(url: url, range: start...end, fps: fps, height: height, codec: codec, quality: quality)
         submit(url.lastPathComponent) { progress in
             try await StudioMovieExporter.write(scene:scene,settings:settings,progress:progress)

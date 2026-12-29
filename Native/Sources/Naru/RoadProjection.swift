@@ -66,22 +66,28 @@ struct RoadPlane: Sendable, Equatable {
 struct RoadLens: Sendable {
     let sensorSize: CGSize
     let focal: Double
-    // Homogeneous mapping of (forward, right, 1) to normalized image (u,v,w).
+    // Both directions use the same calibrated rays. The ground shader passes
+    // (forward, right, 1). The overlay additionally knows height above/below
+    // that plane. Normalized coordinates belong to the *entire* sensor.
+    let recordedHeight: Double
+    private let down: SIMD3<Double>
     let projection: simd_double3x3
 
-    init?(sensor: Int?, wide: Bool, calibration: RoadCalibration) {
-        guard calibration.valid else { return nil }
+    init?(sensor: Int?, wide: Bool, calibration: RoadCalibration, adjustment: MountAdjustment = .zero) {
+        let height=calibration.height+adjustment.height
+        let rpy=adjustment.orientation(calibration)
+        guard calibration.valid, adjustment.valid, height>0, height<10, RoadCalibration.plausible(rpy) else {return nil}
+        recordedHeight=calibration.height
         switch sensor {
         case 1, 2: sensorSize=CGSize(width:1928,height:1208); focal=wide ? 567 : 2648
         case 3: sensorSize=CGSize(width:1344,height:760); focal=wide ? 425.25 : 1141.5
         default: return nil
         }
-        var rotation = Self.rotation(calibration.rotation)
+        var rotation = Self.rotation(rpy)
         if wide {
             guard let adjustment=calibration.wideRotation, RoadCalibration.plausible(adjustment) else { return nil }
             rotation = Self.rotation(adjustment) * rotation
         }
-        // K [view_from_device · R | (0,height,0)] at calibrated z=0.
         // The lens parameters reflect upstream openpilot camera.py. Wide is
         // a pinhole approximation, not a per-device distortion calibration.
         let u = focal/sensorSize.width, v = focal/sensorSize.height
@@ -89,7 +95,11 @@ struct RoadLens: Sendable {
             SIMD3(0.5,u,0), SIMD3(0.5,0,v), SIMD3(1,0,0)
         ])
         let projected = fromDevice * rotation
-        projection = simd_double3x3(columns:(projected[0],projected[1],SIMD3(0,v*calibration.height,0)))
+        down=projected[2]
+        // Express the road origin in calibrated coordinates BEFORE rotation.
+        // The same homography is used by the Metal inverse ground lookup.
+        let origin=projected * SIMD3(-adjustment.forward,-adjustment.right,height)
+        projection=simd_double3x3(columns:(projected[0],projected[1],origin))
     }
 
     static func rotation(_ rpy: SIMD3<Double>) -> simd_double3x3 {
@@ -103,10 +113,35 @@ struct RoadLens: Sendable {
         ])
     }
 
+    /// Origin is the ground beneath the calibrated device. Positive z is
+    /// down. Lane/edge samples already contain the nominal camera height.
+    func ray(_ point: SIMD3<Double>) -> SIMD3<Double> {
+        projection * SIMD3(point.x,point.y,1) + down * point.z
+    }
+    func pixel(_ point: SIMD3<Double>) -> CGPoint? {
+        let p=ray(point)
+        guard p.z>0.01, p.x.isFinite,p.y.isFinite,p.z.isFinite else {return nil}
+        return CGPoint(x:p.x/p.z*sensorSize.width,y:p.y/p.z*sensorSize.height)
+    }
+
     func coordinate(forward: Double, right: Double) -> SIMD2<Double>? {
         let p = projection * SIMD3(forward,right,1)
         guard p.z > 0, p.x >= 0, p.x < p.z, p.y >= 0, p.y < p.z else { return nil }
         return SIMD2(p.x/p.z, p.y/p.z)
+    }
+
+    /// A plane across the road projects to a line, even with an off-axis
+    /// mount. Fade perpendicular to that line; don't mask a fixed screen row.
+    func nearFade(at distance:Double) -> (CGPoint,CGPoint)? {
+        guard distance>0,let near=pixel(SIMD3(distance,0,0)),
+              let side=pixel(SIMD3(distance,1,0)),
+              let far=pixel(SIMD3(distance+1.25,0,0)) else {return nil}
+        let normal=SIMD2(near.y-side.y,side.x-near.x)
+        let length=simd_length_squared(normal)
+        guard length>0.0001 else {return nil}
+        let offset=normal*(simd_dot(normal,SIMD2(far.x-near.x,far.y-near.y))/length)
+        guard simd_length_squared(offset)>0.0001 else {return nil}
+        return (near,CGPoint(x:near.x+offset.x,y:near.y+offset.y))
     }
 
     func accepts(width: Int, height: Int) -> Bool {

@@ -397,6 +397,15 @@ final class DriveMedia: @unchecked Sendable {
         return true
     }
 
+    /// Container movies can have an edit, display transform or baked-in crop.
+    /// Until that transform is known, annotate only the original sensor raster.
+    func isSensorFrame(_ stamp: FrameStamp) -> Bool {
+        guard !stamp.usesMovieTime, stamp.captureNS != nil,
+              let file=files[stamp.source]?[stamp.segment],
+              ["hevc","h265","h264"].contains(file.url.pathExtension.lowercased()) else {return false}
+        return nearestStamp(stamp.source,at:stamp.t)==stamp
+    }
+
     func verified(_ source: String, at time: Double) -> Bool {
         guard let stamp = nearestStamp(source, at: time), let key = mediaSource(source),
               let url = files[key]?[stamp.segment]?.url else { return false }
@@ -449,14 +458,20 @@ final class DriveMedia: @unchecked Sendable {
     /// Only from a media worker. Release the decoder lease before requesting
     /// a second camera, even if both cameras are visible in multiple panels.
     func sensorBuffer(_ stamp: FrameStamp) throws -> CVPixelBuffer? {
-        guard stamp.captureNS != nil, nearestStamp(stamp.source, at:stamp.t) == stamp else { return nil }
-        return try decode(stamp.source, at:stamp.t) { try $0.pixelBuffer(at:$1) }
+        guard isSensorFrame(stamp) else { return nil }
+        return try bufferForRendering(stamp.source,at:stamp.t)
+    }
+
+    /// The caller is already on a media worker. Keep decoder leases and
+    /// buffer processing in one job without sending mutable buffers across it.
+    func bufferForRendering(_ source:String, at time:Double) throws -> CVPixelBuffer? {
+        try decode(source,at:time) { try $0.pixelBuffer(at:$1) }
     }
 
     /// Suspend the caller before taking a decoder lease or waiting on AVFoundation.
     func pixelBuffer(_ source: String, at time: Double) async throws -> CVPixelBuffer? {
         try await MediaWorkers.playback.run {
-            try self.decode(source, at: time) { try $0.pixelBuffer(at: $1) }
+            try self.bufferForRendering(source,at:time)
         }
     }
 }

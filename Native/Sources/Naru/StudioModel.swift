@@ -26,6 +26,11 @@ struct StudioItem: Identifiable, Codable, Equatable, Sendable {
     var cropZoom:Double?
     var traceSeconds:Double?
     var birdsEye:Bool?
+    var cameraOverlay:CameraOverlay?
+    var activeOverlay: CameraOverlay? {
+        guard kind=="카메라", !projectsRoad, CameraOverlay.supports(path), cameraOverlay?.enabled==true else {return nil}
+        return cameraOverlay
+    }
     var inference:InferenceSettings?
     var projectsRoad:Bool {kind=="카메라" && birdsEye==true}
     var bounds: CGRect { CGRect(x: x-width/2, y: y-height/2, width: width, height: height) }
@@ -183,6 +188,15 @@ enum StudioGeometry {
                        width: 140, height: 48, fontSize: 22)
         }
         selection = []
+    }
+    func addMiciCamera() {
+        let camera=StudioItem(name:"Mici 전방",path:"Road",kind:"카메라",
+                              width:1920,height:1080,fillCamera:false,cameraOverlay:CameraOverlay(enabled:true))
+        checkpoint()
+        let full=CGRect(origin:.zero,size:StudioGeometry.size)
+        let background=items.lastIndex(where:{$0.visible && $0.kind=="카메라" && $0.bounds.contains(full)})
+        items.insert(camera,at:background.map{$0+1} ?? 0)
+        selection=[camera.id]
     }
     func addElement(_ kind: String) {
         checkpoint()

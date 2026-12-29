@@ -254,7 +254,7 @@ struct BenchInspector: View {
                 case .camera:
                     Toggle("전방 버드아이",isOn:Binding(get:{panel.showsInference},set:{model.birdView($0,in:panel.id)}))
                     if panel.showsInference {
-                        InferenceInspector(settings:binding(\.inferenceSettings,fallback:.camera))
+                        InferenceInspector(settings:binding(\.inferenceSettings,fallback:.camera),clock:clock)
                     } else {
                     Picker("카메라", selection: binding(\.source, fallback: "Road")) {
                         ForEach(["Road", "Wide", "Driver","QCamera"], id: \.self) { Text($0).tag($0) }
@@ -276,6 +276,10 @@ struct BenchInspector: View {
                     Toggle("화면 채우기", isOn: binding(\.fill, fallback: false)).disabled(panel.pixels == true)
                     Text("확대율 \(panel.zoom, specifier: "%.1f")×").font(.caption)
                     Slider(value: binding(\.zoom, fallback: 1), in: 1...4, step: 0.1)
+                    if CameraOverlay.supports(panel.source),clock.drive?.hasLogs == true || panel.overlays.enabled {
+                        Divider()
+                        CameraOverlayControls(settings:binding(\.overlays,fallback:.init()),clock:clock,source:panel.source)
+                    }
                     }
                 case .graph:
                     Text("표시 신호").font(.caption).foregroundStyle(.secondary)
@@ -293,7 +297,7 @@ struct BenchInspector: View {
                 case .map:
                     Text("재생 위치에 맞춰 경로를 표시합니다.").font(.caption).foregroundStyle(.secondary)
                 case .prediction:
-                    InferenceInspector(settings:binding(\.inferenceSettings,fallback:.init()))
+                    InferenceInspector(settings:binding(\.inferenceSettings,fallback:.init()),clock:clock)
                 case .can:
                     Text("원시 CAN 및 송신 프레임을 검색하고 시간으로 이동합니다.").font(.caption).foregroundStyle(.secondary)
                 }

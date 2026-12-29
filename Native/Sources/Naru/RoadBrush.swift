@@ -39,32 +39,11 @@ struct RoadBrush {
         guard let shape=polygon(visible,halfWidth:0.90),let first=visible.first else {return}
         let origin=vehicle ? first.x:0
         let span=vehicle ? max(8,plane.distance-origin) : plane.distance
-        var stops=[CGFloat](), colors=[CGColor]()
-        if longitudinal==false {
-            stops=[0,0.5,1]
-            colors=[RoadTint(rgb:SIMD3(13,248,122),alpha:102).color,
-                    RoadTint(rgb:SIMD3(114,255,92),alpha:89).color,
-                    RoadTint(rgb:SIMD3(114,255,92),alpha:0).color]
-        } else if longitudinal==true {
-            // Use each sample's own X. A fixed time grid would put the
-            // braking colour at the wrong distance when speed changes.
-            var index=0
-            while index<visible.count {
-                let v=visible[index]
-                guard let a=v.acceleration else {break}
-                let progress=min(1,max(0,(v.x-origin)/span))
-                if stops.last.map({progress>$0}) ?? true {
-                    stops.append(progress)
-                    colors.append(RoadTint.acceleration(a,fraction:progress).color)
-                }
-                index += (index+2<visible.count && visible.count>6) ? 2:1
-            }
-        }
+        let gradient=RoadTint.gradient(visible,longitudinal:longitudinal) {min(1,max(0,($0.x-origin)/span))}
         ctx.saveGState()
         ctx.setAlpha(visibility)
         ctx.addPath(shape)
-        if colors.count>1,let gradient=CGGradient(colorsSpace:CGColorSpace(name:CGColorSpace.sRGB),
-            colors:colors as CFArray,locations:stops) {
+        if let gradient {
             ctx.clip()
             ctx.drawLinearGradient(gradient,start:plane.point(forward:origin,right:0),
                 end:plane.point(forward:origin+span,right:0),options:[.drawsBeforeStartLocation,.drawsAfterEndLocation])
@@ -95,14 +74,21 @@ struct RoadBrush {
 
     func stop(at distance:Double,model:ModelSample,path:[RoadVertex],visibility:Double) {
         guard let point=RoadVertex.interpolate(path,at:distance) else {return}
+        let edges=model.stopEdges(at:point)
+        bar(at:point,left:edges.0,right:edges.1,route:path,alpha:0.6+0.4*visibility)
+    }
+}
+
+extension ModelSample {
+    func stopEdges(at point:RoadVertex) -> (Double,Double) {
         func boundary(_ i:Int,otherwise:Double) -> Double {
-            guard model.laneProbabilities.indices.contains(i),model.laneProbabilities[i]>0.5,
-                  let line=model.lines["laneLines\(i)"],
-                  let edge=RoadVertex.interpolate(RoadVertex.ordered(line),at:distance)
+            guard laneProbabilities.indices.contains(i),laneProbabilities[i]>0.5,
+                  let line=lines["laneLines\(i)"],
+                  let edge=RoadVertex.interpolate(RoadVertex.ordered(line),at:point.x)
             else {return otherwise}
             return edge.y-point.y
         }
-        bar(at:point,left:boundary(1,otherwise:-1.8),right:boundary(2,otherwise:1.8),route:path,alpha:0.6+0.4*visibility)
+        return (boundary(1,otherwise:-1.8),boundary(2,otherwise:1.8))
     }
 }
 

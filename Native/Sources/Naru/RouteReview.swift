@@ -240,7 +240,7 @@ import SwiftUI
                 try await Task.sleep(for:.milliseconds(5))
             }
         }
-        @MainActor func capture(_ name:String) async throws {
+        @MainActor func capture(_ name:String,control:String?=nil) async throws {
             guard let path else{return}
             let folder=URL(fileURLWithPath:path,isDirectory:true)
             try FileManager.default.createDirectory(at:folder,withIntermediateDirectories:true)
@@ -252,18 +252,23 @@ import SwiftUI
                 // Allow the final projected geometry to reach the window.
                 try await Task.sleep(for:.milliseconds(250))
             }
-            window.displayIfNeeded()
+            let target:NSWindow
+            if let control {
+                guard let popup=ReviewControls.window(containing:control) else {throw DriveFailure("검증할 팝오버 없음")}
+                target=popup
+            } else {target=window}
+            target.displayIfNeeded()
             for attempt in 0...2 {
                 let command=Process()
                 command.executableURL=URL(fileURLWithPath:"/usr/sbin/screencapture")
-                command.arguments=["-x","-o","-l",String(window.windowNumber),image.path]
+                command.arguments=["-x","-o","-l",String(target.windowNumber),image.path]
                 try command.run()
                 command.waitUntilExit()
                 if command.terminationStatus==0 {break}
                 if attempt==2 {throw DriveFailure("검증 창 캡처 실패")}
                 try await Task.sleep(for:.milliseconds(250))
             }
-            print("window",name,window.frame.size,window.backingScaleFactor)
+            print("window",name,target.frame.size,target.backingScaleFactor)
         }
         @MainActor func settled(_ target:Double,_ keys:[String]) -> Bool {
             guard let drive=clock.drive,!drive.partial else{return false}
@@ -274,7 +279,7 @@ import SwiftUI
         }
         try await wait("재생 범위"){clock.durationKnown && clock.drive?.partial==false}
         print("duration",clock.duration,"bounds+data reads",await clock.drive!.plan.reads)
-        if env["NARU_INFERENCE_REVIEW"]=="1" {
+        if env["NARU_INFERENCE_REVIEW"]=="1" || LoadMetrics.checkOverlay {
             // Click only marked controls in our own windows. No global input
             // monitoring or accessibility permissions are required.
             func press(_ id:String, input:String? = nil) async throws {
@@ -299,6 +304,115 @@ import SwiftUI
             }
             s.side[.bench] = .detailOnly; s.inspectors[.bench]=false
             window.appearance=NSAppearance(named:.darkAqua)
+            if LoadMetrics.checkOverlay {
+                guard actions else {throw DriveFailure("카메라 표시 항목 검사 모드가 필요합니다.")}
+                s.bench.preset(0)
+                guard let id=s.bench.root.ids.first else {throw DriveFailure("카메라 패널 없음")}
+                func check(_ name:String, _ source:String="Road", visible:Bool=true) async throws {
+                    try await wait(name) {
+                        guard let frame=LoadMetrics.submittedInk[source],frame.visible==visible,
+                              settled(clock.time,[source]) else {return false}
+                        return frame.frame==LoadMetrics.last[source]
+                    }
+                    try await Task.sleep(for:.milliseconds(320))
+                    guard let drive=clock.drive else {throw DriveFailure("주행 없음")}
+                    let options=visible ? s.bench.panels[id]?.activeOverlay : nil
+                    try await LoadMetrics.checkPausedFrame(drive,key:source,time:clock.time,overlay:options,
+                                                           mount:clock.mount.adjustment)
+                    try await capture(name)
+                }
+                clock.seek(87.957974)
+                try await check("original",visible:false)
+                try await press("camera.mici")
+                try await check("road")
+                try await press("camera.mici")
+                try await check("disabled",visible:false)
+                try await press("camera.mici")
+                try await wait("그래픽 재표시"){LoadMetrics.submittedInk["Road"]?.visible==true}
+                try await press("camera.options")
+                try await capture("options",control:"inference.camera.path")
+                try await press("inference.camera.path")
+                try await wait("경로 끄기"){s.bench.panels[id]?.overlays.layers.contains(.path)==false}
+                try await check("lanes")
+                try await press("inference.camera.path")
+                try await press("camera.observations")
+                try await wait("추가 관측"){s.bench.panels[id]?.overlays.layers.contains(.relativeAcceleration)==true}
+                window.makeKeyAndOrderFront(nil)
+                try await press("camera.options")
+                clock.seek(23.808072)
+                try await check("accelerating")
+                clock.seek(74.45798)
+                try await check("leads")
+                s.bench.panels[id]?.source="Wide"
+                try await check("wide","Wide")
+                s.bench.panels[id]?.source="Road"
+                s.inspector=true
+                try await check("inspector")
+                try await press("camera.mount")
+                try await press("mount.좌우")
+                try await press("mount.좌우",input:"18")
+                try await press("mount.높이")
+                try await capture("mount",control:"mount.reset")
+                try await wait("장착 위치 조정"){abs(clock.mount.adjustment.right-0.18)<0.0001}
+                try await check("corrected")
+                try await press("mount.reset")
+                try await wait("기록값 복원"){clock.mount.adjustment == .zero}
+                try await check("restored")
+                s.inspector=false
+                for target in [74.45,23.8,119.0,59,23.8,87.957974] { clock.seek(target) }
+                try await check("seek")
+                clock.seek(1.5)
+                try await check("uncalibrated",visible:false)
+                guard LoadMetrics.submittedInk["Road"]?.note?.contains("보정값")==true else {
+                    throw DriveFailure("장착 보정 상태 누락")
+                }
+                clock.seek(74.45798)
+                s.bench.preset(6)
+                guard let paired=s.bench.root.ids.first else {throw DriveFailure("동시 비교 패널 없음")}
+                s.bench.panels[paired]?.overlays.enabled=true
+                try await wait("주행 추론 동시 표시") {
+                    surface(window.contentView)?.displayed?.frameID==1472 && LoadMetrics.submittedInk["Road"]?.visible==true
+                }
+                try await capture("paired")
+                let previous=surface(window.contentView)?.rendered ?? 0
+                clock.mount.set(MountAdjustment(pitch:0.6,right:0.18))
+                try await wait("주행 추론 동시 보정"){(surface(window.contentView)?.rendered ?? 0)>previous}
+                try await Task.sleep(for:.milliseconds(400))
+                if let drive=clock.drive {
+                    try await LoadMetrics.checkPausedFrame(drive,key:"Road",time:clock.time,
+                        overlay:s.bench.panels[paired]?.activeOverlay,mount:clock.mount.adjustment)
+                }
+                try await capture("paired-adjusted")
+                clock.mount.set(.zero)
+                s.bench.preset(1)
+                for id in s.bench.root.ids {s.bench.panels[id]?.overlays.enabled=true}
+                clock.seek(87.957974)
+                try await wait("두 카메라 프레임") {
+                    settled(clock.time,["Road","Wide"]) && LoadMetrics.submittedInk["Road"]?.visible==true &&
+                        LoadMetrics.submittedInk["Wide"]?.visible==true
+                }
+                if let drive=clock.drive {
+                    for key in ["Road","Wide"] {
+                        try await LoadMetrics.checkPausedFrame(drive,key:key,time:clock.time,overlay:.init(enabled:true))
+                    }
+                }
+                try await capture("both")
+                s.bench.preset(7)
+                clock.seek(87.957974)
+                try await wait("Mici 프리셋"){settled(clock.time,["Road"]) && LoadMetrics.submittedInk["Road"]?.visible==true}
+                window.appearance=NSAppearance(named:.aqua)
+                window.setFrame(.init(x:0,y:0,width:1024,height:640),display:true)
+                try await capture("compact")
+                s.space = .studio
+                s.side[.studio] = .detailOnly
+                s.studio.addMiciCamera()
+                s.inspector=true
+                try await capture("studio")
+                s.preview()
+                try await capture("clean")
+                print("Camera overlay review PASS")
+                return
+            }
             s.bench.preset(6)
             guard let model=s.bench.root.ids.last else {throw DriveFailure("추론 패널 없음")}
             s.bench.select(model)
@@ -506,7 +620,8 @@ import SwiftUI
                         window.removeChildWindow(cover)
                         cover.orderOut(nil)
                     }
-                    try await LoadMetrics.checkPausedFrame(data, key: "Road", time: target)
+                    let options=s.bench.panels.values.first(where:{$0.kind == .camera && $0.source=="Road"})?.activeOverlay
+                    try await LoadMetrics.checkPausedFrame(data,key:"Road",time:target,overlay:options,mount:clock.mount.adjustment)
                 }
             }
         }

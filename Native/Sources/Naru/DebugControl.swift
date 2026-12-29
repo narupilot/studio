@@ -21,7 +21,7 @@ private struct ReviewControlAnchor: NSViewRepresentable {
 }
 
 @MainActor enum ReviewControls {
-    static func click(_ id:String, input:String? = nil) -> Bool {
+    private static func anchor(_ id:String,in root:NSView) -> ReviewControlView? {
         func find(_ view: NSView) -> ReviewControlView? {
             guard !view.isHiddenOrHasHiddenAncestor else { return nil }
             if let anchor = view as? ReviewControlView, anchor.controlID == id,
@@ -31,8 +31,17 @@ private struct ReviewControlAnchor: NSViewRepresentable {
             for child in view.subviews { if let match = find(child) { return match } }
             return nil
         }
+        return find(root)
+    }
+    static func window(containing id:String) -> NSWindow? {
+        NSApp.windows.first { window in
+            guard window.isVisible,let root=window.contentView else {return false}
+            return anchor(id,in:root)?.window === window
+        }
+    }
+    static func click(_ id:String, input:String? = nil) -> Bool {
         for window in NSApp.windows where window.isVisible {
-            guard let root = window.contentView, let anchor = find(root), anchor.window === window else { continue }
+            guard let root = window.contentView, let anchor = anchor(id,in:root), anchor.window === window else { continue }
             let visible = anchor.visibleRect.intersection(anchor.bounds)
             guard !visible.isNull, !visible.isEmpty else { continue }
             let x = id.hasPrefix("inference.") ? visible.minX+min(8,visible.width/2) : visible.midX

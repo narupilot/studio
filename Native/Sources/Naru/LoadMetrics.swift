@@ -52,12 +52,16 @@ import QuartzCore
         return result
     }
     private static var queued = [String:(FrameStamp,CVPixelBuffer)]()
+    static let checkOverlay=ProcessInfo.processInfo.environment["NARU_OVERLAY_REVIEW"]=="1"
+    private(set) static var submittedInk=[String:(frame:FrameStamp,visible:Bool,note:String?)]()
     private static let checkScrub=ProcessInfo.processInfo.environment["NARU_SCRUB"]=="1"
-    static func verifyRequest(_ source:String,stamp:FrameStamp,buffer:CMSampleBuffer) {
-        guard checkScrub, let pixel=buffer.imageBuffer else {return}
+    static func verifyRequest(_ source:String,stamp:FrameStamp,buffer:CMSampleBuffer,annotated:Bool,note:String?) {
+        guard checkScrub || checkOverlay, let pixel=buffer.imageBuffer else {return}
+        if checkOverlay {submittedInk[source]=(stamp,annotated,note)}
         queued[source]=(stamp,pixel)
     }
-    static func checkPausedFrame(_ drive: DriveData, key: String, time: Double) async throws {
+    static func checkPausedFrame(_ drive: DriveData, key: String, time: Double,
+                                 overlay:CameraOverlay?=nil,mount:MountAdjustment = .zero) async throws {
         guard let renderer = renderers.object(forKey: key as NSString),
               let stamp = drive.media.nearestStamp(key, at: time) else { throw DriveFailure("표시 프레임 없음") }
         let original = try await Task.detached {
@@ -65,10 +69,20 @@ import QuartzCore
                                           frames: [stamp], partialTiming: true)
             guard let buffer = try await isolated.pixelBuffer(key, at: stamp.t),
                   let data = pixels(buffer) else { throw DriveFailure("원본 프레임 대조 실패") }
+            if let overlay {
+                let ink=try CameraInk.render(overlay,drive:drive,stamp:stamp,width:CVPixelBufferGetWidth(buffer),
+                                             height:CVPixelBufferGetHeight(buffer),mount:mount)
+                // A scrub can legitimately land in a missing or inactive
+                // interval. In that case the raw pixels must be untouched.
+                guard let image=ink.image else {return data}
+                guard let reference=pixels(try CameraInkBlender().composite(buffer,overlay:image)),reference != data
+                else {throw DriveFailure(ink.note ?? "오버레이가 표시되지 않았습니다.")}
+                return reference
+            }
             return data
         }.value
         guard let submitted=queued[key],submitted.0==stamp,pixels(submitted.1)==original else {
-            throw DriveFailure("마지막으로 제출한 프레임과 원본이 다릅니다.")
+            throw DriveFailure("마지막으로 제출한 프레임과 기준 영상이 다릅니다.")
         }
         // macOS can suspend presentation when the Space isn't visible. Never
         // count an enqueued frame or a previous, covered still as a visible pass.

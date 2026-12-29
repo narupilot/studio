@@ -152,6 +152,7 @@ enum Space: String, CaseIterable, Identifiable {
         do {
             clock.drive=try DriveData(plan:plan,durationHint:hint)
         } catch {self.error=error.localizedDescription;return}
+        clock.mount.open(catalog,route:first)
         clock.reset(hint)
         clock.setRange(.output,0...hint)
         clock.analysis=0...hint
@@ -235,8 +236,8 @@ enum Space: String, CaseIterable, Identifiable {
         for panel in bench.panels.values where bench.maximized==nil || bench.maximized==panel.id {
             switch panel.kind {
             case .camera:
-                if panel.showsInference { result.model=true }
-                else if panel.statusHUD == true {
+                if panel.showsInference || panel.activeOverlay != nil {result.model=true}
+                if !panel.showsInference && panel.statusHUD == true {
                     result.paths.formUnion(["selfdriveState.active","selfdriveState.enabled","controlsState.active",
                         "controlsState.enabled","carState.steeringAngleDeg","carControl.latActive","carControl.longActive",
                         "carState.leftBlinker","carState.rightBlinker","carState.brakePressed","carState.gasPressed"])
@@ -265,8 +266,22 @@ enum Space: String, CaseIterable, Identifiable {
            let start=data.media.times.first,start>0,start<2 {clock.seek(start)}
         guard !data.partial else {return}
         if (otherPlan == nil || data.hasLogs), let interval=data.gap ?? data.activeRange,interval.contains(requested) {
-            window=interval.lowerBound..<interval.upperBound.nextUp
-            if !interval.contains(clock.time),clock.time != requested {refresh(force:true);return}
+            var lower=interval.lowerBound,upper=interval.upperBound.nextUp
+            // A reverse scrub into the very start of a loaded log needs the
+            // previous calibration. Fetch adjacent data only on that demand.
+            if let focus=data.focus,data.gap==nil,
+               data.slices.contains(where:{$0.id==focus && $0.demand.model}) {
+                if requested>lower+RoutePlan.modelHistory,
+                   !data.slices.contains(where:{$0.id<focus}),data.plan.files.contains(where:{$0.segment<focus}) {
+                    lower+=RoutePlan.modelHistory
+                }
+                if requested<interval.upperBound-RoutePlan.modelTail,
+                   !data.slices.contains(where:{$0.id>focus}),data.plan.files.contains(where:{$0.segment>focus}) {
+                    upper=interval.upperBound-RoutePlan.modelTail
+                }
+            }
+            window=lower..<upper
+            if !window.contains(clock.time),clock.time != requested {refresh(force:true);return}
         }
         if data.exactEnd {clock.refineDuration(data.duration)}
         if otherPlan == nil || data.comparison != nil {scheduleIdleRead()}

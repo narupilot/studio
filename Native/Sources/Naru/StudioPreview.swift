@@ -9,7 +9,7 @@ struct StudioPreview: View {
     @State private var status = PreviewStatus()
 
     var body: some View {
-        let scene = StudioScene(items: items, drive: clock.drive, duration: clock.duration)
+        let scene = StudioScene(items: items, drive: clock.drive, duration: clock.duration, mount:clock.mount.adjustment)
         PreviewHost(clock: clock, scene: scene, playing: clock.playing, status: status)
             .overlay {
                 if let error = status.error {
@@ -119,7 +119,7 @@ private struct PreviewHost: NSViewRepresentable {
             self.work = nil
             // Never present an obsolete seek or a frame from another route.
             let advancing = clock.playing && clock.time >= request.time && clock.time-request.time < 0.25
-            if request.epoch == clock.discontinuity && request.scene.drive?.plan === self.scene?.drive?.plan &&
+            if request.epoch == clock.discontinuity && request.scene == self.scene &&
                (request.time == clock.time || advancing) {
                 switch result {
                 case .success(let value):

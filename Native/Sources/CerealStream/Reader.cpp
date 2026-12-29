@@ -285,7 +285,17 @@ struct NaruLog {
                 if (!sink.calibration || !sink.meta) break;
                 const bool wide = event.which() == Event::WIDE_ROAD_CAMERA_STATE;
                 auto state = wide ? event.getWideRoadCameraState() : event.getNarrowRoadCameraState();
-                const int sensor = int(state.getSensor());
+                int sensor = int(state.getSensor());
+                // A transformed raster needs its own intrinsics. Full dimensions
+                // alone cannot prove the optical centre or the field of view.
+                const auto transform = state.getTransform();
+                if (transform.size()) {
+                    bool identity = transform.size() == 9;
+                    for (unsigned i=0; identity && i<9; ++i) {
+                        identity = std::abs(transform[i] - (i % 4 == 0 ? 1.0f : 0.0f)) < 1e-6f;
+                    }
+                    if (!identity) sensor = -2;
+                }
                 // The sensor is a property of the stream. Do not silently guess
                 // a single lens if the recorded source changes within a segment.
                 auto& knownSensor = sensors[wide];

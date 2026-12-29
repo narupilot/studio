@@ -170,22 +170,40 @@ extension DriveData {
         return values
     }
 
-    func inference(at time: Double, camera: FrameStamp? = nil) -> InferenceFrame {
+    func calibration(at ns: Int64) -> RoadCalibration? {
+        guard ns >= 0, let sample=latest(\.perception.calibration, at:ns, within:2_000_000_000, date:\.ns),
+              sample.valid else {return nil}
+        return sample
+    }
+
+    // Frame IDs can restart. Require a unique model pass in the short
+    // publication window of the original exposure, even across two segments.
+    func modelForExposure(_ camera:FrameStamp) -> ModelSample? {
+        guard camera.source=="Road" || camera.source=="Wide",!camera.usesMovieTime,
+              let ns=camera.captureNS,ns>0 else {return nil}
+        var match:ModelSample?
+        for slice in slices {
+            let lookup=camera.source=="Road" ? slice.perception.roadFrames:slice.perception.wideFrames
+            guard let i=lookup[camera.frameID],slice.models.indices.contains(i) else {continue}
+            let sample=slice.models[i]
+            guard sample.ns>=ns,sample.ns-ns<=500_000_000 else {continue}
+            guard match==nil else {return nil}
+            match=sample
+        }
+        return match
+    }
+
+    func inference(at time: Double, camera: FrameStamp? = nil, adjustment: MountAdjustment = .zero,
+                   movingReturns:Bool = true) -> InferenceFrame {
         var result = InferenceFrame()
         guard time.isFinite, time >= 0, time <= duration, let origin=slices.first?.origin,
               time < Double(Int64.max - origin) * 1e-9 else { return result }
         let ns = camera?.captureNS ?? (origin + Int64((time*1e9).rounded()))
+        if let camera {
+            result.model=modelForExposure(camera)
+            result.matchedFrame=result.model != nil
+        }
         for slice in slices {
-            if let camera {
-                let lookup = camera.source == "Road" ? slice.perception.roadFrames : slice.perception.wideFrames
-                if let i=lookup[camera.frameID], slice.models.indices.contains(i) {
-                    let model=slice.models[i]
-                    if model.ns >= ns, model.ns-ns <= 500_000_000 {
-                        result.model=model
-                        result.matchedFrame=true
-                    }
-                }
-            }
             if (camera.map { $0.segment == slice.id } ?? (slice.start <= time && time <= slice.end)) {
                 result.roadSensor = slice.info["roadSensor"].flatMap(Int.init)
                 result.wideSensor = slice.info["wideSensor"].flatMap(Int.init)
@@ -224,13 +242,16 @@ extension DriveData {
         // Log-only review still observes the playhead as a strict upper bound.
         let sweepNS = result.matchedFrame ? (result.radar?.ns ?? ns) : ns
         result.tracks=latest(\.perception.returns, at:sweepNS, within:180_000_000, date:\.ns)
-        if let track=result.tracks, !track.targets.isEmpty {
+        if movingReturns, let track=result.tracks, !track.targets.isEmpty {
             func speed(at t:Int64) -> Double? {
                 latest(\.perception.motion,at:t,within:100_000_000,date:\.ns)?.velocity
             }
             let turns=history(\.perception.rotation,through:track.ns,span:1_000_000_000,date:\.ns).map { spin -> EgoTurn in
-                let calibration=latest(\.perception.calibration,at:spin.ns,within:2_000_000_000,date:\.ns)
-                let yaw=calibration.flatMap { $0.valid ? spin.yaw($0) : nil }
+                let yaw=calibration(at:spin.ns).flatMap { sample -> Double? in
+                    let rpy=adjustment.orientation(sample)
+                    guard adjustment.valid, RoadCalibration.plausible(rpy) else {return nil}
+                    return (RoadLens.rotation(rpy).transpose * spin.rate).z
+                }
                 return EgoTurn(ns:spin.ns,velocity:speed(at:spin.ns) ?? .nan,yaw:yaw ?? .nan)
             }
             let traffic=RadarTraffic(
@@ -258,9 +279,7 @@ extension DriveData {
             }
             result.leadBars=bars
         }
-        if let sample=latest(\.perception.calibration, at:ns, within:2_000_000_000, date:\.ns), sample.valid {
-            result.calibration=sample
-        }
+        result.calibration=calibration(at:ns)
         return result
     }
 }

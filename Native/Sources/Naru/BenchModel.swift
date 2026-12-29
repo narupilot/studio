@@ -40,6 +40,15 @@ struct BenchPanel: Codable, Identifiable, Equatable {
     // Optional storage keeps 0.3.0 saved layouts decodable.
     var inference: InferenceSettings?
     var birdsEye: Bool?
+    var cameraOverlay: CameraOverlay?
+    var overlays: CameraOverlay {
+        get {cameraOverlay ?? CameraOverlay()}
+        set {cameraOverlay=newValue}
+    }
+    var activeOverlay: CameraOverlay? {
+        guard kind == .camera, !showsInference, CameraOverlay.supports(source), overlays.enabled else {return nil}
+        return overlays
+    }
     var showsInference: Bool { kind == .prediction || (kind == .camera && birdsEye == true) }
     var inferenceSettings: InferenceSettings {
         get { inference ?? (kind == .camera ? .camera : .init()) }
@@ -152,6 +161,9 @@ struct BenchSnapshot: Codable {
         case 1: root = split(false, make(.camera), make(.camera)); if let id = root.ids.last { panels[id]?.source = "Wide" }
         case 2: root = split(true, make(.graph, ["carState.vEgo"]), make(.graph, ["carState.steeringAngleDeg"]))
         case 3: root = split(true, make(.camera), make(.graph, ["carState.vEgo"]), 0.68)
+        case 7:
+            root=make(.camera)
+            if let id=root.ids.first {panels[id]?.overlays.enabled=true}
         case 6:
             root = split(false, make(.camera), make(.prediction), 0.57)
             if let id=root.ids.last {

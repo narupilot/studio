@@ -107,7 +107,11 @@ struct Shell:View {
         .alert("naru studio",isPresented:Binding(get:{s.error != nil},set:{if !$0{s.error=nil}})){
             Button("확인"){s.error=nil}
         } message:{Text(s.error ?? "")}
-        .onDisappear { if let m=s.monitor { NSEvent.removeMonitor(m) }; s.clock.pause() }
+        .onReceive(NotificationCenter.default.publisher(for:NSApplication.willTerminateNotification)) { _ in
+            s.clock.mount.flush()
+            s.catalog.finishQueuedWrites()
+        }
+        .onDisappear { if let m=s.monitor { NSEvent.removeMonitor(m) }; s.clock.pause(); s.clock.mount.flush() }
         .sheet(isPresented:$s.devices){ DeviceSheet {url in s.ingest(url,copy:false)} }
         .sheet(isPresented:$s.exportSheet){
             ExportSheet(model:s.studio,clock:s.clock){ name,work in

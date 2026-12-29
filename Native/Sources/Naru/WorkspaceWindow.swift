@@ -239,7 +239,7 @@ private struct WindowChrome:Equatable {
         case Item.library:return libraryViews
         case Item.layout:
             return menu(id,"패널 배치","rectangle.split.3x1",
-                ["카메라","다중 카메라","다중 그래프","영상과 그래프","주행 개요","카메라와 버드아이","","저장한 배치","현재 배치 저장"],
+                ["카메라","다중 카메라","다중 그래프","영상과 그래프","주행 개요","카메라와 버드아이","Mici 카메라","","저장한 배치","현재 배치 저장"],
                 #selector(preset(_:)),enabled:state.hasRoute)
         case Item.preview:return action(id,"미리보기","eye",#selector(preview),enabled:state.hasRoute)
         case Item.addRoute:return menu(id,"가져오기","plus",["폴더 또는 파일 참조…","라이브러리로 복사…","기기에서 가져오기…"],#selector(choose(_:)))
@@ -270,8 +270,9 @@ private struct WindowChrome:Equatable {
     @objc private func preset(_ item:NSMenuItem) {
         switch item.tag {
         case 5: session.bench.preset(6)
-        case 7: session.bench.preset(5)
-        case 8: session.bench.save()
+        case 6: session.bench.preset(7)
+        case 8: session.bench.preset(5)
+        case 9: session.bench.save()
         default: session.bench.preset(item.tag)
         }
     }

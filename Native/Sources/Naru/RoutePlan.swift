@@ -275,14 +275,21 @@ actor RoutePlan {
         }
         let id=try locate(t,demand:demand)
         let current=try read(id,demand)
-        if neighbors || t>=current.end-0.25, let next=ids.first(where:{$0>id}) {
+        if neighbors || t>=current.end-(demand.model ? Self.modelTail:0.25), let next=ids.first(where:{$0>id}) {
             do {_ = try read(next,demand)} catch is CancellationError {throw CancellationError()}
             catch { /* A missing neighbor cannot invalidate the focused source. */ }
         }
-        if t>0 && t<=current.start+0.25, let previous=ids.last(where:{$0<id}) { _ = try? read(previous,demand) }
+        if t>0 && t<=current.start+(demand.model ? Self.modelHistory:0.25), let previous=ids.last(where:{$0<id}) {
+            _ = try? read(previous,demand)
+        }
         try Task.checkCancellation()
         return try window(current,at:t,comparison:comparison,demand:demand)
     }
+
+    // A camera exposure can need two seconds of earlier calibration/filters
+    // and a later model (500 ms) plus its associated radar message (150 ms).
+    nonisolated static let modelHistory=2.5
+    nonisolated static let modelTail=0.75
 
     /// Continue single-frame navigation past the in-memory window. Camera
     /// timing is resolved from a neighboring source rather than a nominal FPS.

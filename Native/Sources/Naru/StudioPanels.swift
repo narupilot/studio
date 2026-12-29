@@ -28,6 +28,7 @@ struct StudioLayers: View {
             HStack {
                 Menu {
                     Button("카메라 추가") { model.addElement("카메라") }
+                    Button("Mici 전방 카메라 추가") {model.addMiciCamera()}
                     Button("그래프 추가") { model.addElement("그래프") }
                     Button("텍스트 추가") { model.addElement("텍스트") }
                     Button("도형 추가") { model.addElement("도형") }
@@ -122,13 +123,16 @@ struct StudioInspector: View {
                                 Picker("전방 거리",selection:view.distance) {
                                     ForEach(InferenceSettings.ranges,id:\.self) {Text("\($0) m").tag($0)}
                                 }
-                                InferenceInspector(settings:view)
+                                InferenceInspector(settings:view,clock:clock)
                             } else {
                                 Picker("스트림",selection:binding(item.id,\.path,item.path)) {
                                     ForEach(["Road","Wide","Driver","QCamera"],id:\.self){Text($0)}
                                 }
                                 Toggle("화면 채우기",isOn:option(item,\.fillCamera,false))
                                 Slider(value:option(item,\.cropZoom,1),in:1...4){Text("크롭")}
+                                if CameraOverlay.supports(item.path) {
+                                    CameraOverlayControls(settings:option(item,\.cameraOverlay,.init()),clock:clock,source:item.path)
+                                }
                             }
                         } else if item.kind != "텍스트" && item.kind != "도형" {
                             SignalChooser(title:"신호",directory:clock.directory,selection:binding(item.id,\.path,item.path))

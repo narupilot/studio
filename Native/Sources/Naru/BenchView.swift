@@ -107,6 +107,9 @@ private struct BenchPanelView: View {
     private var settings:Binding<InferenceSettings> {
         Binding(get:{model.panels[id]?.inferenceSettings ?? .init()},set:{model.panels[id]?.inferenceSettings=$0})
     }
+    private var overlays: Binding<CameraOverlay> {
+        Binding(get:{model.panels[id]?.overlays ?? .init()},set:{model.panels[id]?.overlays=$0})
+    }
     private func resetCamera(fill:Bool) {
         model.panels[id]?.zoom=1;model.panels[id]?.panX=0;model.panels[id]?.panY=0
         model.panels[id]?.pixels=false;model.panels[id]?.fill=fill
@@ -142,6 +145,9 @@ private struct BenchPanelView: View {
                             }
                         } label:{Text(panel.showsInference ? "전방 버드아이":panel.source).fontWeight(.semibold)}
                         .menuStyle(.borderlessButton).fixedSize().help("카메라와 화면 비율")
+                        if !panel.showsInference, CameraOverlay.supports(panel.source),clock.drive?.hasLogs == true || panel.overlays.enabled {
+                            CameraTools(settings:overlays,clock:clock,source:panel.source)
+                        }
                         if !panel.showsInference,clock.drive?.media.unconfirmedCapture.contains(panel.source) == true {
                             ViewThatFits(in: .horizontal) {
                                 Label("촬영 시각 미확인", systemImage: "clock.badge.exclamationmark").fixedSize()
@@ -287,7 +293,7 @@ private struct BenchCamera: View {
             let h = base * nativeSize.height * panel.zoom
             ZStack {
                 Color.black
-                PlaybackCamera(clock: clock, source: panel.source, nativeSize:$nativeSize)
+                PlaybackCamera(clock: clock, source: panel.source, overlay:panel.activeOverlay, nativeSize:$nativeSize)
                     .frame(width: w, height: h)
                     .position(x: geo.size.width / 2 + panel.panX, y: geo.size.height / 2 + panel.panY)
                 if panel.statusHUD == true, let drive = clock.drive {

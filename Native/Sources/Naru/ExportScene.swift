@@ -7,15 +7,16 @@ struct StudioScene: Sendable, Equatable {
     let items: [StudioItem]
     let drive: DriveData?
     let duration: Double
+    var mount: MountAdjustment = .zero
     static func == (lhs: Self, rhs: Self) -> Bool {
-        lhs.items == rhs.items && lhs.duration == rhs.duration && lhs.drive === rhs.drive
+        lhs.items == rhs.items && lhs.duration == rhs.duration && lhs.drive === rhs.drive && lhs.mount == rhs.mount
     }
 
     static func channels(_ items:[StudioItem]) -> Set<String> {
         Set(items.filter { $0.visible && !$0.path.isEmpty && !["카메라","텍스트","도형"].contains($0.kind) }.map(\.path))
     }
     static func needsModels(_ items:[StudioItem]) -> Bool {
-        items.contains{$0.visible && $0.projectsRoad}
+        items.contains{$0.visible && ($0.projectsRoad || $0.activeOverlay != nil)}
     }
     static func traceLength(_ items:[StudioItem]) -> Double {
         items.lazy.filter { $0.visible && $0.kind == "그래프" }.map { min(120,max(1,$0.traceSeconds ?? 30)) }.max() ?? 0
@@ -118,16 +119,29 @@ struct StudioScene: Sendable, Equatable {
         ctx.restoreGState()
     }
     #endif
-    private func camera(_ source: String, at time: Double, rect: CGRect, fill: Bool, zoom: Double, ctx: CGContext) throws {
+    private func camera(_ source: String, at time: Double, rect: CGRect, fill: Bool, zoom: Double,
+                        overlay: CameraOverlay?, ctx: CGContext) throws {
         ctx.saveGState(); defer { ctx.restoreGState() }
         ctx.clip(to: rect)
+        ctx.beginTransparencyLayer(in:rect,auxiliaryInfo:nil)
+        defer {ctx.endTransparencyLayer()}
         ctx.setFillColor(CGColor(gray: 0, alpha: 1)); ctx.fill(rect)
         if let drive {
             guard let frame = try drive.media.imageForRendering(source, at: time) else { slate(rect, ctx: ctx); return }
             let sx = rect.width / CGFloat(frame.width), sy = rect.height / CGFloat(frame.height)
             let scale = (fill ? max(sx, sy) : min(sx, sy)) * max(1, CGFloat(zoom))
             let size = CGSize(width: CGFloat(frame.width)*scale, height: CGFloat(frame.height)*scale)
-            image(frame, in: CGRect(x: rect.midX-size.width/2, y: rect.midY-size.height/2, width: size.width, height: size.height), ctx: ctx)
+            let raster=CGRect(x:rect.midX-size.width/2,y:rect.midY-size.height/2,width:size.width,height:size.height)
+            // Source and transparent ink share the exact same fit, user crop,
+            // rotation, layer opacity and clip. Apply opacity only once.
+            if let overlay,let stamp=drive.media.nearestStamp(source,at:time),
+               let graphic=try CameraInk.render(overlay,drive:drive,stamp:stamp,width:frame.width,
+                                                height:frame.height,mount:mount).image {
+                image(frame,in:raster,ctx:ctx)
+                image(graphic,in:raster,ctx:ctx)
+            } else {
+                image(frame,in:raster,ctx:ctx)
+            }
         } else {
             #if DEBUG
             let scale = (fill ? max(rect.width/960, rect.height/540) : min(rect.width/960, rect.height/540)) * max(1, CGFloat(zoom))
@@ -173,7 +187,7 @@ struct StudioScene: Sendable, Equatable {
             let scale=max(1,r.height/540)
             let logical=CGSize(width:r.width/scale,height:r.height/scale)
             let request=RoadScene(drive:drive,time:time,settings:item.inference ?? .camera,
-                                  size:logical,scale:scale)
+                                  size:logical,scale:scale,mount:mount)
             let picture=try request.draw()
             image(picture.image,in:r,ctx:ctx)
             if let note=picture.note {
@@ -184,7 +198,7 @@ struct StudioScene: Sendable, Equatable {
                      size:height*0.58,color:CGColor(gray:1,alpha:1),in:ctx,maxWidth:max(1,r.width-12))
             }
         } else if item.kind == "카메라" {
-            try camera(item.path, at: time, rect: r, fill: item.fillCamera == true, zoom: item.cropZoom ?? 1, ctx: ctx)
+            try camera(item.path, at: time, rect: r, fill: item.fillCamera == true, zoom: item.cropZoom ?? 1, overlay:item.activeOverlay, ctx: ctx)
         } else if item.kind == "도형" {
             ctx.setFillColor(tint); ctx.addPath(shape); ctx.fillPath()
         } else {
@@ -243,7 +257,12 @@ struct StudioScene: Sendable, Equatable {
         ctx.scaleBy(x: size.width/1920, y: -size.height/1080)
         let canvas = CGRect(x: 0, y: 0, width: 1920, height: 1080)
         ctx.clip(to: canvas)
-        try camera("Road", at: time, rect: canvas, fill: true, zoom: 1, ctx: ctx)
+        // Keep the legacy background for documents without a full-frame
+        // camera. An explicit camera already owns its letterbox and backdrop.
+        let bottom=items.first(where:\.visible)
+        if bottom?.kind != "카메라" || bottom?.bounds != canvas || bottom?.opacity != 1 || bottom?.rotation != 0 {
+            try camera("Road", at:time,rect:canvas,fill:true,zoom:1,overlay:nil,ctx:ctx)
+        }
         for item in items where item.visible { try layer(item, at: time, ctx: ctx) }
     }
     func image(at time: Double, size: CGSize = CGSize(width: 1920, height: 1080)) async throws -> CGImage {

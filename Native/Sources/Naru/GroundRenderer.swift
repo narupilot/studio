@@ -20,6 +20,7 @@ final class GroundRenderer: @unchecked Sendable {
         var road, wide: simd_float3x3
         var roadColor, wideColor: SIMD4<Float>
         var extent: SIMD4<Float>
+        var roadStart: Float
     }
     static let shared = Result { try GroundRenderer() }
     private let device: MTLDevice
@@ -76,7 +77,7 @@ final class GroundRenderer: @unchecked Sendable {
         let source: RoadSource
     }
 
-    func draw(road: Input?, wide: Input?, plane: RoadPlane) throws -> Output {
+    func draw(road: Input?, wide: Input?, plane: RoadPlane, roadStart:Double=0) throws -> Output {
         try Task.checkCancellation()
         var failures = [String]()
         func resolve(_ input:Input?) -> Planes? {
@@ -90,7 +91,7 @@ final class GroundRenderer: @unchecked Sendable {
         }
         guard plane.size.width.isFinite,plane.size.height.isFinite,
               (1...2048).contains(plane.size.width),(1...2048).contains(plane.size.height),
-              plane.distance.isFinite, plane.distance > 0 else { throw DriveFailure("버드아이 크기가 잘못되었습니다.") }
+              plane.distance.isFinite, plane.distance > 0, (0...10).contains(roadStart) else { throw DriveFailure("버드아이 크기가 잘못되었습니다.") }
         let width=Int(plane.size.width),height=Int(plane.size.height), length=width*height*4
         guard let buffer=device.makeBuffer(length:length,options:.storageModeShared),
               let command=queue.makeCommandBuffer(),let encoder=command.makeComputeCommandEncoder() else {
@@ -98,7 +99,8 @@ final class GroundRenderer: @unchecked Sendable {
         }
         var params=Parameters(road:first.projection,wide:second.projection,
                               roadColor:first.color,wideColor:second.color,
-                              extent:SIMD4(Float(width),Float(height),Float(plane.distance),a == nil ? 2 : b == nil ? 1 : 3))
+                              extent:SIMD4(Float(width),Float(height),Float(plane.distance),a == nil ? 2 : b == nil ? 1 : 3),
+                              roadStart:Float(roadStart))
         encoder.setComputePipelineState(pipeline)
         encoder.setTexture(first.yTexture,index:0); encoder.setTexture(first.uvTexture,index:1)
         encoder.setTexture(second.yTexture,index:2); encoder.setTexture(second.uvTexture,index:3)
@@ -133,7 +135,7 @@ final class GroundRenderer: @unchecked Sendable {
     private static let shader = """
     #include <metal_stdlib>
     using namespace metal;
-    struct Params { float3x3 road, wide; float4 roadColor, wideColor, extent; };
+    struct Params { float3x3 road, wide; float4 roadColor, wideColor, extent; float roadStart; };
     float4 camera(texture2d<float> y, texture2d<float> uv, float3 p, float4 spec) {
         if (p.z <= 0.0f) return 0.0f;
         float2 q = p.xy / p.z;
@@ -161,6 +163,7 @@ final class GroundRenderer: @unchecked Sendable {
             // Preserve detail in the centre and feather only the boundary.
             float weight = b.w<=0.0f ? 1.0f : smoothstep(0.0f,.09f,a.w);
             pixel=float4(mix(b.rgb,a.rgb,weight),1.0f);
+            if (p.roadStart>0) pixel*=smoothstep(p.roadStart,p.roadStart+1.25f,ground.x);
         }
         out[uint(wh.x)*i.y+i.x]=uchar4(pixel*255.0f+.5f);
     }

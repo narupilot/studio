@@ -3,10 +3,10 @@ import Foundation
 /// Absolute positions in the *current* device frame. In particular, vRel
 /// must not be used to advance a vehicle along the road in this frame.
 struct RoadVertex: Equatable {
-    let x,y:Double
+    let x,y,z:Double
     var acceleration:Double?
-    init(_ x: Double, _ y: Double, _ acceleration: Double? = nil) {
-        self.x=x;self.y=y
+    init(_ x: Double, _ y: Double, _ acceleration: Double? = nil, z:Double = 0) {
+        self.x=x;self.y=y;self.z=z
         self.acceleration=acceleration.flatMap{$0.isFinite ? $0:nil}
     }
 
@@ -15,13 +15,14 @@ struct RoadVertex: Equatable {
         result.reserveCapacity(values.count/3)
         for i in 0..<(values.count/3) {
             let x=Double(values[3*i]), y=Double(values[3*i+1])
-            guard abs(x)<2000,abs(y)<2000 else {break}
+            let z=Double(values[3*i+2])
+            guard abs(x)<2000,abs(y)<2000,abs(z)<2000 else {break}
             guard x>=0 else {continue}
             if let previous=result.last {
                 if x<previous.x {break}
                 if x==previous.x {continue}
             }
-            result.append(RoadVertex(x,y,i<acceleration.count ? Double(acceleration[i]):nil))
+            result.append(RoadVertex(x,y,i<acceleration.count ? Double(acceleration[i]):nil,z:z))
         }
         return result
     }
@@ -35,7 +36,7 @@ struct RoadVertex: Equatable {
             let f=(x-a.x)/(b.x-a.x)
             var acceleration:Double?
             if let low=a.acceleration, let high=b.acceleration {acceleration=low+(high-low)*f}
-            return RoadVertex(x,a.y+(b.y-a.y)*f,acceleration)
+            return RoadVertex(x,a.y+(b.y-a.y)*f,acceleration,z:a.z+(b.z-a.z)*f)
         }
         return nil
     }

@@ -41,9 +41,13 @@ struct InferenceControls: View {
 
 struct InferenceInspector: View {
     @Binding var settings: InferenceSettings
+    let clock:RouteClock
     var body: some View {
         Picker("배경",selection:$settings.source) {
             ForEach(RoadSource.allCases,id:\.self){ Text($0.title).tag($0) }
+        }
+        if settings.source != .diagram {
+            MountButton(clock:clock,source:settings.source == .wide ? "Wide":"Road")
         }
         InferenceControls(settings:$settings)
         Text("P와 2는 선행차, R?는 미분류 이동체입니다. 화살표는 진행 방향, 녹색과 빨간색은 해당 차량의 가속과 감속입니다. Δa는 자차 대비 가속도입니다. 점선은 레이더 추정, M은 모델 가설입니다.")
@@ -71,6 +75,9 @@ struct PredictionPanel: View {
                     ForEach(InferenceSettings.ranges,id:\.self) { Text("\($0) m").tag($0) }
                 }.labelsHidden().fixedSize()
                 Spacer(minLength:0)
+                if settings.source != .diagram {
+                    MountButton(clock:clock,source:settings.source == .wide ? "Wide":"Road",compact:true)
+                }
                 Button {options.toggle()} label: {
                     Label("표시 항목",systemImage:"checklist")
                 }.fixedSize().popover(isPresented:$options,arrowEdge:.bottom) {
@@ -78,7 +85,7 @@ struct PredictionPanel: View {
                 }.help("경로, 차선, 선행차와 보조 정보 표시").accessibilityIdentifier("inference.layers").reviewControl("inference.layers")
             }.controlSize(.small).padding(.horizontal,8).frame(height:30)
             if let drive=clock.drive {
-                RoadHost(clock:clock,settings:settings,playing:clock.playing,identity:ObjectIdentifier(drive),status:status)
+                RoadHost(clock:clock,settings:settings,mount:clock.mount.adjustment,playing:clock.playing,identity:ObjectIdentifier(drive),status:status)
                     .frame(maxWidth:.infinity,maxHeight:.infinity)
                     .background(.black).clipped()
                     .overlay {
@@ -123,11 +130,12 @@ struct PredictionPanel: View {
 private struct RoadHost: NSViewRepresentable {
     let clock: RouteClock
     let settings: InferenceSettings
+    let mount: MountAdjustment
     let playing: Bool
     let identity: ObjectIdentifier
     let status: RoadStatus
     func makeNSView(context:Context)->RoadSurface {RoadSurface(clock:clock,status:status)}
-    func updateNSView(_ view:RoadSurface,context:Context){view.bind(settings,playing:playing,identity:identity)}
+    func updateNSView(_ view:RoadSurface,context:Context){view.bind(settings,mount:mount,playing:playing,identity:identity)}
     static func dismantleNSView(_ view:RoadSurface,coordinator:()){view.stop()}
 }
 
@@ -145,6 +153,7 @@ private struct RoadHost: NSViewRepresentable {
     private let status:RoadStatus
     private let image=CALayer()
     private var settings:InferenceSettings?
+    private var mount=MountAdjustment.zero
     private var playing=false
     private var identity:ObjectIdentifier?
     private var previous:Request?
@@ -164,8 +173,9 @@ private struct RoadHost: NSViewRepresentable {
         clock.subscribeToMedia(subscription) {[weak self] t in self?.request(at:t)}
     }
     required init?(coder:NSCoder){nil}
-    func bind(_ value:InferenceSettings,playing:Bool,identity:ObjectIdentifier) {
-        guard settings != value || self.playing != playing || self.identity != identity else {return}
+    func bind(_ value:InferenceSettings,mount:MountAdjustment,playing:Bool,identity:ObjectIdentifier) {
+        guard settings != value || self.mount != mount || self.playing != playing || self.identity != identity else {return}
+        self.mount=mount
         settings=value; self.playing=playing; self.identity=identity
         if let clock { request(at:clock.time,force:true) }
     }
@@ -186,7 +196,7 @@ private struct RoadHost: NSViewRepresentable {
     }
     private func request(at t:Double,force:Bool=false) {
         guard let clock, let drive=clock.drive, let settings, bounds.width>=1,bounds.height>=1,t.isFinite else {return}
-        let next=RoadScene(drive:drive,time:t,settings:settings,size:bounds.size,scale:Double(window?.backingScaleFactor ?? 1))
+        let next=RoadScene(drive:drive,time:t,settings:settings,size:bounds.size,scale:Double(window?.backingScaleFactor ?? 1),mount:mount)
         let frames=RoadFrames.resolve(drive.media,at:t,source:settings.source)
         if let old=previous {
             if old.epoch != clock.discontinuity || old.scene.drive.plan !== drive.plan {
@@ -216,7 +226,8 @@ private struct RoadHost: NSViewRepresentable {
             guard let self,let clock=self.clock else {return}
             defer { self.work=nil; self.renderLatest() }
             guard !Task.isCancelled, request.epoch==clock.discontinuity,
-                  request.scene.drive.plan === clock.drive?.plan, request.scene.settings==self.settings else {return}
+                  request.scene.drive.plan === clock.drive?.plan, request.scene.settings==self.settings,
+                  request.scene.mount==self.mount else {return}
             switch result {
             case .success(let picture):
                 CATransaction.begin();CATransaction.setDisableActions(true)

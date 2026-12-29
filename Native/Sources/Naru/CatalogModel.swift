@@ -80,6 +80,7 @@ struct CatalogRecord: Identifiable, Codable {
     var fps: Double? = nil
     var logDetails: [String:String]? = nil
     var manuallyDisconnected: Bool? = nil
+    var mountAdjustment: MountAdjustment? = nil
 }
 
 @MainActor @Observable final class CatalogModel {
@@ -211,6 +212,8 @@ struct CatalogRecord: Identifiable, Codable {
             records[id] = r
         }
     }
+    // Only at application termination, after outstanding edits are flushed.
+    func finishQueuedWrites() {writer.sync {}}
     func persist() {
         guard live, writable else { return }
         do { try saveDisk() } catch { storageError = error.localizedDescription }

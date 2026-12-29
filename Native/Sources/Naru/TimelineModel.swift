@@ -142,6 +142,7 @@ struct RouteMarker: Identifiable, Equatable {
             }
         }
     }
+    let mount=RouteMount()
     let overview=RouteOverview()
     var tracksExpanded=false
     var displayData:DriveData? {overview.primary ?? drive}

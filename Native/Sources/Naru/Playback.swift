@@ -47,7 +47,41 @@ import AVFoundation
 private struct Presentation: @unchecked Sendable {
     let buffer: CMSampleBuffer
     let size: CGSize
-    init(_ pixel: CVPixelBuffer, at time: Double, timed:Bool) throws {
+    let note: String?
+    #if DEBUG
+    let annotated: Bool
+    #endif
+
+    static func decode(_ stamp:FrameStamp, media:DriveMedia, drive:DriveData,
+                       overlay: CameraOverlay?, mount:MountAdjustment, blender:CameraInkBlender,
+                       at time:Double, timed:Bool) async throws -> Presentation? {
+        // Keeping video and graphics in a single sample makes AVFoundation's
+        // scheduled presentation atomic at every playback rate and seek.
+        return try await MediaWorkers.playback.run {
+            guard let original=try media.bufferForRendering(stamp.source,at:stamp.t) else {return nil}
+            try Task.checkCancellation()
+            guard let overlay else {return try Presentation(original,at:time,timed:timed)}
+            do {
+                let ink=try CameraInk.render(overlay,drive:drive,stamp:stamp,
+                                             width:CVPixelBufferGetWidth(original),height:CVPixelBufferGetHeight(original),
+                                             mount:mount)
+                guard let graphic=ink.image else {
+                    return try Presentation(original,at:time,timed:timed,note:ink.note)
+                }
+                let composite=try blender.composite(original,overlay:graphic)
+                return try Presentation(composite,at:time,timed:timed,annotated:true)
+            } catch is CancellationError {throw CancellationError()}
+            catch {
+                return try Presentation(original,at:time,timed:timed,note:error.localizedDescription)
+            }
+        }
+    }
+
+    init(_ pixel: CVPixelBuffer, at time: Double, timed:Bool, note:String?=nil, annotated:Bool=false) throws {
+        self.note=note
+        #if DEBUG
+        self.annotated=annotated
+        #endif
         var format: CMVideoFormatDescription?
         var status=CMVideoFormatDescriptionCreateForImageBuffer(allocator:kCFAllocatorDefault,
             imageBuffer:pixel,formatDescriptionOut:&format)
@@ -66,11 +100,15 @@ private struct Presentation: @unchecked Sendable {
 
 @MainActor @Observable private final class CameraState {
     var message="영상 준비 중"
+    var overlayNote: String?
     func show(_ text:String) { if message != text {message=text} }
 }
 
 @MainActor private final class CameraSurface:NSView {
     private let video=AVSampleBufferDisplayLayer()
+    private let blender=CameraInkBlender()
+    private var overlay: CameraOverlay?
+    private var mount=MountAdjustment.zero
     private let subscription=UUID()
     private let source:String
     private weak var clock:RouteClock?
@@ -78,7 +116,9 @@ private struct Presentation: @unchecked Sendable {
     private var sizeBinding:Binding<CGSize>
     private var drive:DriveData?
     private var displayed:FrameStamp?
-    private var hasImage=false
+    // The renderer can retain a still while we repaint that exposure.
+    // displayed tracks queue state. visibleStamp survives a graphics flush.
+    private var visibleStamp:FrameStamp?
     private var requested:FrameStamp?
     private var worker:Task<Presentation?,Error>?
     private var generation=0
@@ -131,16 +171,25 @@ private struct Presentation: @unchecked Sendable {
         CATransaction.commit()
     }
 
-    func bind(_ data:DriveData) {
-        // The initial binding attaches this surface to a single route. Subsequent
-        // windows arrive from the playhead, including while playback is paused.
-        guard drive == nil else { return }
+    func bind(_ data:DriveData, overlay:CameraOverlay?, mount:MountAdjustment) {
+        let changed=self.overlay != overlay || (overlay != nil && self.mount != mount)
+        self.overlay=overlay;self.mount=mount
+        guard drive == nil || changed else {return}
+        if changed {invalidateInk()}
         drive=data
-        // Do not publish observed state during a representable update.
         Task { @MainActor [weak self] in
             guard let self,let clock=self.clock else{return}
             self.update(clock.time)
         }
+    }
+
+    private func invalidateInk() {
+        supersede()
+        clearPrediction()
+        // The same exposure can now have different geometry. Discard any
+        // scheduled samples but leave the last complete image until replaced.
+        video.sampleBufferRenderer.flush()
+        displayed=nil
     }
 
     func stop() {
@@ -167,15 +216,18 @@ private struct Presentation: @unchecked Sendable {
     private func clear(_ message:String) {
         if worker != nil {supersede()}
         if !ready.isEmpty || prediction != nil {clearPrediction()}
-        if hasImage {
+        if visibleStamp != nil {
             video.sampleBufferRenderer.flush(removingDisplayedImage:true,completionHandler:nil)
-            hasImage=false
+            visibleStamp=nil
             displayed=nil
         }
         state.show(message)
+        state.overlayNote=nil
     }
     private func update(_ time:Double) {
         guard let clock, let drive = clock.drive, self.drive?.plan === drive.plan else { return }
+        if overlay != nil,let old=self.drive, old !== drive,
+           !drive.preservesProjection(of:old,at:time,source:source) {invalidateInk()}
         self.drive = drive
         var media = drive.media
         // During cross-file scrubbing the visible graph may already have
@@ -238,23 +290,23 @@ private struct Presentation: @unchecked Sendable {
         cancel()
         let token=generation
         requested=stamp
-        if hasImage && !clock.playing {
+        if let visibleStamp, visibleStamp != stamp, !clock.playing {
             feedback=Task { [weak self] in
                 do {try await Task.sleep(for:.milliseconds(90))} catch {return}
-                guard let self,self.generation==token else{return}
+                guard !Task.isCancelled,let self,self.generation==token,self.requested==stamp,
+                      self.worker?.isCancelled==false else{return}
                 self.state.show("탐색 중")
             }
         }
-        let key=source, decoder=media
+        let key=source, decoder=media, overlay=overlay, mount=mount, blender=blender
         // A frozen media clock needs a sample at the exact seek time, even
         // for a held frame. DisplayImmediately conflicts with controlTimebase.
         let timed = clock.mediaTimebase != nil
         let presentationTime = clock.playing ? min(time,stamp.t):time
         let requestEpoch = clock.discontinuity
         let work=Task.detached(priority:.userInitiated) { () throws -> Presentation? in
-            guard let buffer=try await decoder.pixelBuffer(key,at:stamp.t) else{return nil}
-            try Task.checkCancellation()
-            return try Presentation(buffer,at:presentationTime,timed:timed)
+            try await Presentation.decode(stamp,media:decoder,drive:drive,overlay:overlay,
+                                          mount:mount,blender:blender,at:presentationTime,timed:timed)
         }
         worker=work
         Task { [weak self] in
@@ -289,12 +341,13 @@ private struct Presentation: @unchecked Sendable {
         if !wasScheduled {
             renderer.enqueue(frame.buffer)
             #if DEBUG
-            LoadMetrics.verifyRequest(source,stamp:stamp,buffer:frame.buffer)
+            LoadMetrics.verifyRequest(source,stamp:stamp,buffer:frame.buffer,annotated:frame.annotated,note:frame.note)
             LoadMetrics.submit(source,stamp:stamp,now:clock.time)
             #endif
         }
         displayed=stamp
-        hasImage=true
+        if state.overlayNote != frame.note {state.overlayNote=frame.note}
+        visibleStamp=stamp
         if sizeBinding.wrappedValue != frame.size {sizeBinding.wrappedValue=frame.size}
         state.show("")
         #if DEBUG
@@ -324,13 +377,14 @@ private struct Presentation: @unchecked Sendable {
         }
         predicting=stamp
         guard !missing.isEmpty else{return}
-        let media=data.media, key=source, timed=clock?.mediaTimebase != nil
+        let media=data.media, timed=clock?.mediaTimebase != nil
+        let overlay=overlay, mount=mount, blender=blender
         prediction=Task.detached(priority:.userInitiated) { [weak self] in
             for (frame,deadline) in missing {
                 guard !Task.isCancelled else{return}
                 do {
-                    guard let pix=try await media.pixelBuffer(key,at:frame.t) else{break}
-                    let sample=try Presentation(pix,at:deadline,timed:timed)
+                    guard let sample=try await Presentation.decode(frame,media:media,drive:data,overlay:overlay,
+                                                                  mount:mount,blender:blender,at:deadline,timed:timed) else {break}
                     guard !Task.isCancelled else{return}
                     await self?.store(sample,for:frame,from:stamp)
                 } catch {break}
@@ -356,7 +410,7 @@ private struct Presentation: @unchecked Sendable {
             renderer.enqueue(frame.buffer)
             scheduled.insert(stamp)
             #if DEBUG
-            LoadMetrics.verifyRequest(source,stamp:stamp,buffer:frame.buffer)
+            LoadMetrics.verifyRequest(source,stamp:stamp,buffer:frame.buffer,annotated:frame.annotated,note:frame.note)
             LoadMetrics.submit(source,stamp:stamp,now:clock.time)
             #endif
         }
@@ -373,21 +427,24 @@ private struct DirectVideo:NSViewRepresentable {
     let drive:DriveData
     let source:String
     let state:CameraState
+    let overlay:CameraOverlay?
+    let mount:MountAdjustment
     @Binding var nativeSize:CGSize
     func makeNSView(context:Context)->CameraSurface {
         CameraSurface(source:source,clock:clock,state:state,size:$nativeSize)
     }
-    func updateNSView(_ view:CameraSurface,context:Context) {view.bind(drive)}
+    func updateNSView(_ view:CameraSurface,context:Context) {view.bind(drive,overlay:overlay,mount:mount)}
     static func dismantleNSView(_ view:CameraSurface,coordinator:()) {view.stop()}
 }
 
 struct PlaybackCamera:View {
     let clock:RouteClock
     let source:String
+    let overlay:CameraOverlay?
     @Binding var nativeSize:CGSize
     var body:some View {
         if let drive=clock.drive {
-            LiveCamera(clock:clock,source:source,drive:drive,nativeSize:$nativeSize)
+            LiveCamera(clock:clock,source:source,drive:drive,overlay:overlay,nativeSize:$nativeSize)
                 .id("\(ObjectIdentifier(drive.plan))-\(source)")
         } else {
             #if DEBUG
@@ -403,11 +460,19 @@ private struct LiveCamera:View {
     let clock:RouteClock
     let source:String
     let drive:DriveData
+    let overlay:CameraOverlay?
     @Binding var nativeSize:CGSize
     @State private var state=CameraState()
     var body:some View {
-        DirectVideo(clock:clock,drive:drive,source:source,state:state,nativeSize:$nativeSize)
+        DirectVideo(clock:clock,drive:drive,source:source,state:state,overlay:overlay,mount:clock.mount.adjustment,nativeSize:$nativeSize)
             .background(.black)
+            .overlay(alignment:.bottomLeading) {
+                if overlay != nil, state.message.isEmpty, let note=state.overlayNote {
+                    Label(note,systemImage:"viewfinder").font(.caption)
+                        .foregroundStyle(.white).padding(6).background(.black.opacity(0.8))
+                        .allowsHitTesting(false)
+                }
+            }
             .overlay {
                 if !state.message.isEmpty {
                     Text(clock.panelError ?? state.message).font(.callout)
