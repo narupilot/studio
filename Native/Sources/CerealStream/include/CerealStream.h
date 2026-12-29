@@ -10,6 +10,18 @@ extern "C" {
 // Readers are independent, confined to one producer and have no UI dependencies.
 typedef struct NaruLog NaruLog;
 typedef struct {
+    float x, y, time, acceleration;
+} NaruLeadPoint;
+typedef struct {
+    uint64_t track;
+    float distance, left, speed, velocity, acceleration;
+    int slot, tracked;
+} NaruTarget;
+typedef struct {
+    float roll, pitch, yaw, height, wideRoll, widePitch, wideYaw;
+    int valid, hasWide;
+} NaruCalibration;
+typedef struct {
     void *context;
     void (*meta)(void *, const char *, const char *);
     void (*frame)(void *, int, int32_t, uint32_t, uint32_t, int64_t, int64_t, int64_t);
@@ -17,6 +29,15 @@ typedef struct {
     void (*path)(void *, const char *);
     void (*sample)(void *, const char *, int64_t, double);
     void (*packet)(void *, int64_t, int, uint8_t, uint32_t, const uint8_t *, size_t);
+    void (*model)(void *, int64_t, int64_t, int64_t);
+    void (*profile)(void *, int, const float *, size_t);
+    void (*motion)(void *, int64_t, float, float, int);
+    void (*torque)(void *, int64_t, float);
+    void (*status)(void *, int64_t, int, int);
+    void (*planning)(void *, int64_t, int);
+    void (*lead)(void *, int, float, float, const NaruLeadPoint *, size_t);
+    void (*radar)(void *, int64_t, int64_t, int, const NaruTarget *, size_t);
+    void (*calibration)(void *, int64_t, NaruCalibration);
     void (*line)(void *, int64_t, int, int, const float *, size_t);
 } NaruOutput;
 

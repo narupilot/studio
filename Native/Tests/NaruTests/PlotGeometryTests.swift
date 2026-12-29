@@ -43,6 +43,19 @@ import Testing
         #expect(elements(isolated.route).lines == 0)
     }
 
+    @Test func decimatingTwiceNeverInventsMissingSamples() {
+        var raw=[SamplePoint]()
+        for i in 0...6000 where i<2500 || i>2700 {
+            raw.append(SamplePoint(t:Double(i)/100,value:Double(i)))
+        }
+        let tile=DriveData.reduce(raw[...],in:0...60,pixels:24)
+        let detail=DriveData.reduce(tile[...],in:0...60,pixels:16,raw:false)
+        #expect(detail.filter(\.startsRun).count==1)
+        let path=normalizedSignalPath(detail,range:0...60,limits:0...6000,recordedGaps:true)
+        #expect(elements(path).moves==2)
+        #expect(elements(path).lines==detail.count-2)
+    }
+
     @Test func signalGapsRemainDisconnected() {
         let points = [0.0, 0.1, 0.2, 8, 8.1, 8.2].map { SamplePoint(t: $0, value: 1) }
         let counts = elements(normalizedSignalPath(points, range: 0...10, limits: 0...2))

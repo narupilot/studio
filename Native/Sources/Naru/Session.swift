@@ -31,6 +31,7 @@ enum Space: String, CaseIterable, Identifiable {
     @ObservationIgnored private var loadingDBC:Task<Void,Never>?
     @ObservationIgnored var preparation:Task<Void,Never>?
     @ObservationIgnored private var stepping:Task<Void,Never>?
+    @ObservationIgnored private(set) var idlePrefetch:Task<Void,Never>?
     @ObservationIgnored var window:Range<Double> = 0..<0
     @ObservationIgnored var otherPlan:RoutePlan?
     @ObservationIgnored var requestID=UUID()
@@ -75,11 +76,12 @@ enum Space: String, CaseIterable, Identifiable {
         let demand:StreamDemand
         let overview:OverviewSelection
         let range:ClosedRange<Double>
+        let playing:Bool
     }
     @ObservationIgnored private var inputs:Inputs?
     private func observeRequests() {
         let next=withObservationTracking {
-            Inputs(space:space,demand:demand,overview:overviewSelection,range:clock.viewport)
+            Inputs(space:space,demand:demand,overview:overviewSelection,range:clock.viewport,playing:clock.playing)
         } onChange: { [weak self] in
             Task { @MainActor [weak self] in self?.observeRequests() }
         }
@@ -88,6 +90,8 @@ enum Space: String, CaseIterable, Identifiable {
         guard let old,old != next,space != .library else{return}
         if old.space != space || old.demand != next.demand {refresh()}
         if old.space != space || old.range != next.range || old.overview != next.overview {updateOverview()}
+        if !old.playing && next.playing { idlePrefetch?.cancel(); idlePrefetch=nil }
+        if old.playing && !next.playing { scheduleIdleRead() }
     }
     func choose(copy:Bool){
         let panel=NSOpenPanel()
@@ -195,7 +199,9 @@ enum Space: String, CaseIterable, Identifiable {
         var view=OverviewSelection()
         if space == .bench {
             for p in bench.panels.values where bench.maximized==nil || bench.maximized==p.id {
-                if p.kind == .camera {view.visibleCamera=true}
+                if p.kind == .camera || (p.kind == .prediction && p.inferenceSettings.source != .diagram) {
+                    view.visibleCamera=true
+                }
                 if p.kind == .graph {view.paths.formUnion(p.paths)}
                 if p.kind == .map {view.positions=true}
             }
@@ -222,13 +228,15 @@ enum Space: String, CaseIterable, Identifiable {
         var result=StreamDemand.playback
         if space == .studio {
             result.paths.formUnion(StudioScene.channels(studio.items))
+            result.model=StudioScene.needsModels(studio.items)
             result.traceSeconds=StudioScene.traceLength(studio.items)
             return result
         }
         for panel in bench.panels.values where bench.maximized==nil || bench.maximized==panel.id {
             switch panel.kind {
             case .camera:
-                if panel.statusHUD == true {
+                if panel.showsInference { result.model=true }
+                else if panel.statusHUD == true {
                     result.paths.formUnion(["selfdriveState.active","selfdriveState.enabled","controlsState.active",
                         "controlsState.enabled","carState.steeringAngleDeg","carControl.latActive","carControl.longActive",
                         "carState.leftBlinker","carState.rightBlinker","carState.brakePressed","carState.gasPressed"])
@@ -261,11 +269,13 @@ enum Space: String, CaseIterable, Identifiable {
             if !interval.contains(clock.time),clock.time != requested {refresh(force:true);return}
         }
         if data.exactEnd {clock.refineDuration(data.duration)}
+        if otherPlan == nil || data.comparison != nil {scheduleIdleRead()}
     }
 
     func refresh(force:Bool=false,predict:Bool=false,interactive:Bool=false) {
         guard catalog.isLive,let initial=clock.drive else{return}
         if space == .library {
+            idlePrefetch?.cancel()
             preparation?.cancel();stepping?.cancel();loadingDBC?.cancel()
             currentDemand=nil
             return
@@ -279,6 +289,7 @@ enum Space: String, CaseIterable, Identifiable {
         lastInteractiveRead = interactive ? now : nil
         if !force,currentDemand==request {return}
         currentDemand=request
+        idlePrefetch?.cancel();idlePrefetch=nil
         predicted=predict
         preparation?.cancel()
         let token=UUID()
@@ -294,6 +305,7 @@ enum Space: String, CaseIterable, Identifiable {
         let cameras=bench.root.ids.compactMap { id -> String? in
             guard bench.maximized==nil || id==bench.maximized,
                   let panel=bench.panels[id],panel.kind == .camera else{return nil}
+            if panel.showsInference { return panel.inferenceSettings.source == .wide ? "Wide":"Road" }
             return panel.source
         }
         if opening {
@@ -322,6 +334,36 @@ enum Space: String, CaseIterable, Identifiable {
                 guard !Task.isCancelled else{return}
                 await self?.failed(error.localizedDescription,token:token)
             }
+        }
+    }
+
+    // While paused, fill one adjacent source window after a short quiet
+    // period. Never compete with initial presentation or a new seek. The
+    // current window, viewport and primary source remain unchanged on failure.
+    private func scheduleIdleRead() {
+        idlePrefetch?.cancel()
+        guard space == .bench, !clock.playing, let request=currentDemand,
+              let seed=clock.drive, let focus=seed.focus, seed.hasLogs, !seed.partial,
+              seed.activeRange?.contains(clock.time)==true,
+              !seed.slices.contains(where: { $0.id > focus }),
+              seed.plan.files.contains(where: { $0.segment > focus }) else { return }
+        let token=requestID
+        idlePrefetch = Task(priority:.utility) { [weak self] in
+            do {
+                try await Task.sleep(for:.milliseconds(220))
+                guard let time=self?.clock.time, self?.requestID==token, self?.space == .bench,
+                      self?.clock.playing==false, seed.activeRange?.contains(time)==true else { return }
+                let other = try await seed.comparison?.plan.snapshot(at:time,demand:request,neighbors:true)
+                let next = try await seed.plan.snapshot(at:time,demand:request,neighbors:true,comparison:other)
+                try Task.checkCancellation()
+                guard let self, self.requestID==token, self.space == .bench, !self.clock.playing,
+                      self.clock.drive?.plan === seed.plan, self.clock.drive?.focus == focus,
+                      next.focus == focus, next.activeRange?.contains(self.clock.time)==true,
+                      let neighbor=next.slices.first(where:{ $0.id > focus }) else { return }
+                next.plan.cameraWindows.record(neighbor, media:next.media)
+                self.clock.drive=next
+                self.predicted=true
+            } catch { /* Speculation is optional. A requested read reports its own error. */ }
         }
     }
 

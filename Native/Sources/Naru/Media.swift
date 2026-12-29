@@ -446,6 +446,13 @@ final class DriveMedia: @unchecked Sendable {
         try decode(source, at: time) { try $0.image(at: $1) }
     }
 
+    /// Only from a media worker. Release the decoder lease before requesting
+    /// a second camera, even if both cameras are visible in multiple panels.
+    func sensorBuffer(_ stamp: FrameStamp) throws -> CVPixelBuffer? {
+        guard stamp.captureNS != nil, nearestStamp(stamp.source, at:stamp.t) == stamp else { return nil }
+        return try decode(stamp.source, at:stamp.t) { try $0.pixelBuffer(at:$1) }
+    }
+
     /// Suspend the caller before taking a decoder lease or waiting on AVFoundation.
     func pixelBuffer(_ source: String, at time: Double) async throws -> CVPixelBuffer? {
         try await MediaWorkers.playback.run {

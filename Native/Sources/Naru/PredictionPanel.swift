@@ -1,100 +1,238 @@
 import SwiftUI
+import AppKit
 
-private struct ModelRequest: Equatable {
-    let drive: ObjectIdentifier?
-    let tick: Int
-}
-
-private struct ModelLine: Sendable {
-    let kind: String
-    let points: [CGPoint]
-}
-
-private func modelLines(_ model: [String: [[Double]]]) -> [ModelLine] {
-    model.keys.sorted().compactMap { key in
-        let points = (model[key] ?? []).compactMap { p -> CGPoint? in
-            guard p.count >= 2, p[0].isFinite, p[1].isFinite else { return nil }
-            return CGPoint(x: p[1], y: p[0])
+struct InferenceControls: View {
+    @Binding var settings: InferenceSettings
+    var body: some View {
+        VStack(alignment:.leading,spacing:8) {
+            ForEach(InferenceLayer.allCases,id:\.self) { layer in
+                if layer == .primary || layer == .projections { Divider() }
+                Toggle(isOn:Binding(get:{settings.layers.contains(layer)},set:{ enabled in
+                    if enabled {settings.layers.insert(layer)} else {settings.layers.remove(layer)}
+                })) {
+                    HStack(spacing:6) {
+                        Text(layer.title)
+                        Spacer(minLength:2)
+                        switch layer {
+                        case .primary: Text("P").accessibilityHidden(true)
+                        case .secondary: Text("2").accessibilityHidden(true)
+                        case .traffic: Text("R?").accessibilityHidden(true)
+                        case .relativeAcceleration: Text("Δa  m/s²").accessibilityHidden(true)
+                        case .tracks: Text("○").accessibilityHidden(true)
+                        case .predictions: Text("M1…").accessibilityHidden(true)
+                        default: EmptyView()
+                        }
+                    }
+                }.toggleStyle(.checkbox).accessibilityIdentifier("inference."+layer.rawValue).reviewControl("inference."+layer.rawValue)
+            }
+            Divider()
+            Toggle("제어 해제 중에도 차선과 경로 표시",isOn:$settings.showWhileInactive)
+                .toggleStyle(.checkbox).controlSize(.small)
+            HStack {
+                Button("모두 켜기"){settings.layers=Set(InferenceLayer.allCases)}
+                Button("모두 끄기"){settings.layers=[]}
+                Spacer(minLength:2)
+                Button("기본값"){settings.layers=InferenceSettings().layers;settings.showWhileInactive=false}
+            }.buttonStyle(.link).controlSize(.small)
         }
-        return points.count >= 2 ? ModelLine(kind: key, points: points) : nil
     }
 }
 
-private struct ModelDrawing: View {
-    let lines: [ModelLine]
-    let distance: Double
+struct InferenceInspector: View {
+    @Binding var settings: InferenceSettings
     var body: some View {
-        Canvas { ctx, size in
-            let scale = size.height / distance
-            for m in stride(from: 10.0, through: distance, by: 10) {
-                let y = size.height - scale * m
-                var line = Path()
-                line.move(to: CGPoint(x: 0, y: y)); line.addLine(to: CGPoint(x: size.width, y: y))
-                ctx.stroke(line, with: .color(.secondary.opacity(0.22)), lineWidth: 1)
-                ctx.draw(Text("\(Int(m))").font(.system(size: 10, design: .monospaced)).foregroundColor(.secondary),
-                         at: CGPoint(x: 6, y: y + 3), anchor: .topLeading)
-            }
-            var clipped = ctx
-            clipped.clip(to: Path(CGRect(origin: .zero, size: size)))
-            for line in lines {
-                var path = Path()
-                for (i, p) in line.points.enumerated() {
-                    let point = CGPoint(x: size.width / 2 + scale * p.x, y: size.height - scale * p.y)
-                    if i == 0 { path.move(to: point) } else { path.addLine(to: point) }
-                }
-                let prediction = line.kind.hasPrefix("position")
-                let lane = line.kind.hasPrefix("lane")
-                clipped.stroke(path, with: .color(prediction ? .accentColor : lane ? .primary : .orange),
-                               style: StrokeStyle(lineWidth: prediction ? 3 : 1.2, lineJoin: .round))
-            }
+        Picker("배경",selection:$settings.source) {
+            ForEach(RoadSource.allCases,id:\.self){ Text($0.title).tag($0) }
         }
-        .overlay {
-            if lines.isEmpty {
-                Text("현재 시각의 모델 데이터 없음").font(.caption).foregroundStyle(.secondary)
-            }
+        InferenceControls(settings:$settings)
+        Text("P와 2는 선행차, R?는 레이더로 추정한 이동체입니다. Δa는 자차 대비 가속도입니다. 점선 테두리는 2초 이내의 직진 추정, M은 같은 차량일 수도 있는 모델 예측입니다.")
+            .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
+        if settings.source != .diagram {
+            Text("전방 노면을 평면으로 펼칩니다. 카메라 밖은 비어 있고, 차량 등 높이가 있는 물체와 광각 가장자리는 늘어질 수 있습니다.")
+                .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
         }
     }
 }
 
 struct PredictionPanel: View {
     let clock: RouteClock
-    @State private var lines: [ModelLine] = []
-    @State private var loaded: ModelRequest?
-    @State private var distance = 60.0
-    private var request: ModelRequest {
-        let t = clock.time
-        return ModelRequest(drive: clock.drive.map(ObjectIdentifier.init), tick: t.isFinite ? Int(max(0, t) * 5) : 0)
-    }
+    @Binding var settings: InferenceSettings
+    @State private var options=false
+    @State private var status=RoadStatus()
+
     var body: some View {
-        let key = request
-        VStack {
-            HStack {
-                Text("modelV2 · m").font(.caption.monospaced())
-                Spacer()
-                Picker("전방", selection: $distance) {
-                    ForEach([30.0, 60, 100, 150], id: \.self) { Text("\(Int($0)) m") }
-                }.fixedSize()
-            }
-            if let loaded, loaded.drive == key.drive, abs(loaded.tick - key.tick) <= 2 {
-                ModelDrawing(lines: lines, distance: distance).clipped()
+        VStack(spacing:0) {
+            HStack(spacing:6) {
+                Picker("배경",selection:$settings.source) {
+                    ForEach(RoadSource.allCases,id:\.self){ Text($0.title).tag($0) }
+                }.labelsHidden().fixedSize().help("노면에 투영할 영상 선택 · 두 카메라는 협각 중앙과 광각 주변부를 결합합니다.")
+                Picker("전방 거리",selection:$settings.distance) {
+                    ForEach(InferenceSettings.ranges,id:\.self) { Text("\($0) m").tag($0) }
+                }.labelsHidden().fixedSize()
+                Spacer(minLength:0)
+                Button {options.toggle()} label: {
+                    Label("표시 항목",systemImage:"checklist")
+                }.fixedSize().popover(isPresented:$options,arrowEdge:.bottom) {
+                    InferenceControls(settings:$settings).frame(width:240).padding()
+                }.help("경로, 차선, 선행차와 보조 정보 표시").accessibilityIdentifier("inference.layers").reviewControl("inference.layers")
+            }.controlSize(.small).padding(.horizontal,8).frame(height:30)
+            if let drive=clock.drive {
+                RoadHost(clock:clock,settings:settings,playing:clock.playing,identity:ObjectIdentifier(drive),status:status)
+                    .frame(maxWidth:.infinity,maxHeight:.infinity)
+                    .background(.black).clipped()
+                    .overlay {
+                        if let error=status.error {
+                            Text(error).font(.caption).foregroundStyle(.white).padding()
+                        } else if status.source==nil { ProgressView().controlSize(.small).colorScheme(.dark) }
+                    }
+                HStack(spacing:6) {
+                    if let source=status.source {
+                        Image(systemName:source == .diagram ? "square.grid.3x3" : "video")
+                        Text(source == .blend ? "협각 + 광각":source.title).fontWeight(.medium).fixedSize()
+                    }
+                    if let note=status.note {
+                        Text(note).lineLimit(1).help(note)
+                    } else {
+                        Spacer(minLength:0)
+                        ViewThatFits(in:.horizontal) {
+                            HStack(spacing:8) {
+                                if settings.layers.contains(.primary) {Text("P 주 선행차")}
+                                if settings.layers.contains(.secondary) {Text("2 다른 선행차")}
+                                if settings.layers.contains(.traffic) {Text("R? 이동체 추정")}
+                                if settings.layers.contains(.tracks) {Text("○ 반사점")}
+                            }.fixedSize()
+                            Text("전방 노면").fixedSize()
+                        }
+                    }
+                    Spacer(minLength:0)
+                }.frame(height:21).padding(.horizontal,8).font(.caption).foregroundStyle(.secondary)
             } else {
-                ContentUnavailableView("모델 데이터 없음", systemImage: "waveform.path")
+                ContentUnavailableView("주행 기록 없음",systemImage:"road.lanes")
             }
-            HStack {
-                Text("예측 경로").foregroundStyle(Color.accentColor)
-                Text("차선")
-                Text("도로 경계").foregroundStyle(.orange)
-            }.font(.caption)
-        }.padding(8)
-        .task(id: key) {
-            guard let drive = clock.drive else { lines = []; loaded = nil; return }
-            let time = clock.time
-            let worker = Task.detached(priority: .userInitiated) {
-                modelLines(drive.model(at: time))
+        }
+    }
+}
+
+@MainActor @Observable private final class RoadStatus {
+    var note:String?
+    var source:RoadSource?
+    var error:String?
+}
+
+private struct RoadHost: NSViewRepresentable {
+    let clock: RouteClock
+    let settings: InferenceSettings
+    let playing: Bool
+    let identity: ObjectIdentifier
+    let status: RoadStatus
+    func makeNSView(context:Context)->RoadSurface {RoadSurface(clock:clock,status:status)}
+    func updateNSView(_ view:RoadSurface,context:Context){view.bind(settings,playing:playing,identity:identity)}
+    static func dismantleNSView(_ view:RoadSurface,coordinator:()){view.stop()}
+}
+
+/// GPU reprojection and Core Graphics overlays are a single work item.
+/// One request runs while a pending request tracks the latest playhead.
+/// Neither the playhead nor individual frames invalidate the inspector tree.
+@MainActor final class RoadSurface: NSView {
+    private struct Request {
+        let scene:RoadScene
+        let epoch:UInt64
+        let frames:RoadFrames
+    }
+    private let subscription=UUID()
+    private weak var clock:RouteClock?
+    private let status:RoadStatus
+    private let image=CALayer()
+    private var settings:InferenceSettings?
+    private var playing=false
+    private var identity:ObjectIdentifier?
+    private var previous:Request?
+    private var pending:Request?
+    private var work:Task<Void,Never>?
+    #if DEBUG
+    private(set) var displayed:RoadPicture?
+    private(set) var rendered=0
+    #endif
+
+    fileprivate init(clock:RouteClock,status:RoadStatus) {
+        self.clock=clock;self.status=status
+        super.init(frame:.zero)
+        wantsLayer=true; image.contentsGravity = .resizeAspect
+        layer?.addSublayer(image)
+        setAccessibilityElement(true);setAccessibilityRole(.image)
+        clock.subscribeToMedia(subscription) {[weak self] t in self?.request(at:t)}
+    }
+    required init?(coder:NSCoder){nil}
+    func bind(_ value:InferenceSettings,playing:Bool,identity:ObjectIdentifier) {
+        guard settings != value || self.playing != playing || self.identity != identity else {return}
+        settings=value; self.playing=playing; self.identity=identity
+        if let clock { request(at:clock.time,force:true) }
+    }
+    func stop() {
+        clock?.unsubscribe(subscription);clock=nil;previous=nil;pending=nil
+        work?.cancel();work=nil;image.contents=nil
+    }
+    override func layout() {
+        super.layout()
+        CATransaction.begin();CATransaction.setDisableActions(true)
+        image.frame=bounds
+        CATransaction.commit()
+        if let clock {request(at:clock.time)}
+    }
+    override func viewDidChangeBackingProperties() {
+        super.viewDidChangeBackingProperties()
+        if let clock {request(at:clock.time)}
+    }
+    private func request(at t:Double,force:Bool=false) {
+        guard let clock, let drive=clock.drive, let settings, bounds.width>=1,bounds.height>=1,t.isFinite else {return}
+        let next=RoadScene(drive:drive,time:t,settings:settings,size:bounds.size,scale:Double(window?.backingScaleFactor ?? 1))
+        let frames=RoadFrames.resolve(drive.media,at:t,source:settings.source)
+        if let old=previous {
+            if old.epoch != clock.discontinuity || old.scene.drive.plan !== drive.plan {
+                work?.cancel()
+                CATransaction.begin();CATransaction.setDisableActions(true)
+                image.contents=nil
+                CATransaction.commit()
+            } else if !force, old.scene.drive === drive, old.scene.settings == settings,
+                      old.scene.size == next.size, old.scene.scale == next.scale,
+                      frames==old.frames, frames.reference != nil || (old.scene.time*30).rounded(.down)==(t*30).rounded(.down) {
+                return
             }
-            let result = await withTaskCancellationHandler { await worker.value } onCancel: { worker.cancel() }
-            guard !Task.isCancelled else { return }
-            lines = result; loaded = key
+        }
+        let request=Request(scene:next,epoch:clock.discontinuity,frames:frames)
+        previous=request;pending=request
+        if work==nil {renderLatest()}
+    }
+
+    private func renderLatest() {
+        guard let request=pending else {return}
+        pending=nil
+        work=Task { [weak self] in
+            let result:Result<RoadPicture,Error>
+            do {
+                result = .success(try await MediaWorkers.playback.run { try request.scene.draw() })
+            } catch {result = .failure(error)}
+            guard let self,let clock=self.clock else {return}
+            defer { self.work=nil; self.renderLatest() }
+            guard !Task.isCancelled, request.epoch==clock.discontinuity,
+                  request.scene.drive.plan === clock.drive?.plan, request.scene.settings==self.settings else {return}
+            switch result {
+            case .success(let picture):
+                CATransaction.begin();CATransaction.setDisableActions(true)
+                self.image.contents=picture.image
+                CATransaction.commit()
+                self.setAccessibilityLabel("전방 추론 · "+picture.detail)
+                if self.toolTip != picture.detail { self.toolTip=picture.detail }
+                if self.status.source != picture.source {self.status.source=picture.source}
+                if self.status.note != picture.note {self.status.note=picture.note}
+                if self.status.error != nil {self.status.error=nil}
+                #if DEBUG
+                self.displayed=picture;self.rendered += 1
+                #endif
+            case .failure(let error):
+                self.image.contents=nil
+                self.status.error=error.localizedDescription
+            }
         }
     }
 }

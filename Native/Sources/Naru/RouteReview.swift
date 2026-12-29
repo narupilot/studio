@@ -253,12 +253,16 @@ import SwiftUI
                 try await Task.sleep(for:.milliseconds(250))
             }
             window.displayIfNeeded()
-            let command=Process()
-            command.executableURL=URL(fileURLWithPath:"/usr/sbin/screencapture")
-            command.arguments=["-x","-o","-l",String(window.windowNumber),image.path]
-            try command.run()
-            command.waitUntilExit()
-            guard command.terminationStatus==0 else {throw DriveFailure("검증 창 캡처 실패")}
+            for attempt in 0...2 {
+                let command=Process()
+                command.executableURL=URL(fileURLWithPath:"/usr/sbin/screencapture")
+                command.arguments=["-x","-o","-l",String(window.windowNumber),image.path]
+                try command.run()
+                command.waitUntilExit()
+                if command.terminationStatus==0 {break}
+                if attempt==2 {throw DriveFailure("검증 창 캡처 실패")}
+                try await Task.sleep(for:.milliseconds(250))
+            }
             print("window",name,window.frame.size,window.backingScaleFactor)
         }
         @MainActor func settled(_ target:Double,_ keys:[String]) -> Bool {
@@ -270,6 +274,162 @@ import SwiftUI
         }
         try await wait("재생 범위"){clock.durationKnown && clock.drive?.partial==false}
         print("duration",clock.duration,"bounds+data reads",await clock.drive!.plan.reads)
+        if env["NARU_INFERENCE_REVIEW"]=="1" {
+            // Click only marked controls in our own windows. No global input
+            // monitoring or accessibility permissions are required.
+            func press(_ id:String, input:String? = nil) async throws {
+                for _ in 0..<75 {
+                    if ReviewControls.click(id,input:input) {
+                        print("Window action", id); fflush(stdout)
+                        try await Task.sleep(for: .milliseconds(80))
+                        return
+                    }
+                    try await Task.sleep(for: .milliseconds(40))
+                }
+                throw DriveFailure("창의 버튼 실행 실패 " + id)
+            }
+            let actions=env["NARU_CHECK_CONTROLS"]=="1"
+            func surface(_ view:NSView?) -> RoadSurface? {
+                guard let view,!view.isHidden else {return nil}
+                if let road=view as? RoadSurface {return road}
+                for child in view.subviews {
+                    if let road=surface(child) {return road}
+                }
+                return nil
+            }
+            s.side[.bench] = .detailOnly; s.inspectors[.bench]=false
+            window.appearance=NSAppearance(named:.darkAqua)
+            s.bench.preset(6)
+            guard let model=s.bench.root.ids.last else {throw DriveFailure("추론 패널 없음")}
+            s.bench.select(model)
+            clock.seek(74.45798)
+            try await wait("두 카메라 투영"){
+                guard let sample=surface(window.contentView)?.displayed else{return false}
+                return sample.source == .blend && sample.frameID==1472 && sample.modelNS==429608888916235
+            }
+            guard let panel=surface(window.contentView) else {throw DriveFailure("버드아이 없음")}
+            print("BIRD",panel.displayed?.detail ?? "")
+            try await capture("front-plane")
+            clock.seek(87.957974)
+            try await wait("감속 경로"){surface(window.contentView)?.displayed?.frameID==1742}
+            try await capture("braking")
+            s.bench.panels[model]?.inferenceSettings.source = .diagram
+            try await wait("감속 도식"){surface(window.contentView)?.displayed?.source == .diagram}
+            try await capture("braking-diagram")
+            s.bench.panels[model]?.inferenceSettings.source = .blend
+            clock.seek(23.808072)
+            try await wait("가속 경로"){surface(window.contentView)?.displayed?.frameID==459}
+            try await capture("accelerating")
+            s.bench.panels[model]?.inferenceSettings.source = .diagram
+            try await wait("가속 도식"){surface(window.contentView)?.displayed?.source == .diagram}
+            try await capture("accelerating-diagram")
+            s.bench.panels[model]?.inferenceSettings.source = .blend
+            clock.seek(74.45798)
+            try await wait("선행차 비교"){surface(window.contentView)?.displayed?.frameID==1472}
+            s.inspectors[.bench]=true
+            s.bench.panels[model]?.inferenceSettings.layers.insert(.projections)
+            s.bench.panels[model]?.inferenceSettings.source = .diagram
+            try await wait("도식"){surface(window.contentView)?.displayed?.source == .diagram}
+            try await capture("layers")
+            if actions {
+                try await press("inference.primary")
+                try await wait("주 선행차 숨김"){s.bench.panels[model]?.inferenceSettings.layers.contains(.primary)==false}
+                try await press("inference.primary")
+                try await wait("주 선행차 다시 표시"){s.bench.panels[model]?.inferenceSettings.layers.contains(.primary)==true}
+            }
+            s.inspectors[.bench]=false
+            s.bench.panels[model]?.inferenceSettings = .init(source:.blend,distance:30)
+            clock.seek(1.5)
+            try await wait("미보정 안내"){surface(window.contentView)?.displayed?.note?.contains("보정값")==true}
+            try await capture("uncalibrated")
+            clock.seek(59)
+            try await wait("첫 구간"){surface(window.contentView)?.displayed?.source == .blend && clock.drive?.focus==0}
+            let count=surface(window.contentView)?.rendered ?? 0
+            let start=CACurrentMediaTime()
+            try pressTransport("play",in:window)
+            try await wait("경계 통과"){clock.time>=63}
+            try pressTransport("play",in:window)
+            try await wait("새 구간의 프레임"){
+                guard let frame=surface(window.contentView)?.displayed,frame.source == .blend,
+                      let id=clock.drive?.media.nearestStamp("Road",at:clock.time)?.frameID else {return false}
+                return frame.frameID==id && clock.drive?.focus==1
+            }
+            print("BIRD boundary",clock.time,"elapsed",CACurrentMediaTime()-start,"updates",(surface(window.contentView)?.rendered ?? 0)-count)
+            s.bench.preset(0)
+            guard let camera=s.bench.root.ids.first else {throw DriveFailure("카메라 없음")}
+            s.bench.birdView(true,in:camera)
+            clock.seek(73.95799)
+            s.bench.panels[camera]?.inferenceSettings.distance = 30
+            try await wait("카메라 버드아이"){surface(window.contentView)?.displayed?.frameID==1462}
+            try await capture("camera-bird")
+            s.bench.panels[camera]?.inferenceSettings.source = .diagram
+            s.bench.panels[camera]?.inferenceSettings.distance = 40
+            try await wait("선행차 예측 경로"){surface(window.contentView)?.displayed?.source == .diagram}
+            try await capture("vehicles")
+            s.bench.preset(3)
+            window.appearance=NSAppearance(named:.aqua)
+            guard let plot=s.bench.root.ids.last else {throw DriveFailure("그래프 없음")}
+            s.bench.select(plot)
+            s.bench.addSignal("carState.vEgoRaw",to:plot,directory:clock.directory)
+            s.bench.addSignal("carState.steeringAngleDeg",to:plot,directory:clock.directory)
+            clock.setViewport(71...76)
+            clock.analysis=73...74
+            try await wait("신호 세 개"){clock.drive?.points("carState.steeringAngleDeg",in:71...76).isEmpty==false}
+            try await capture("dual-axes")
+            if actions {
+                try await press("plot.followPlayhead")
+                try await wait("추적 해제"){!clock.followPlayhead}
+                try await press("plot.followPlayhead")
+                try await wait("추적 켜기"){clock.followPlayhead}
+            }
+            try pressTransport("play",in:window)
+            try await wait("그래프 따라가기"){clock.time>76.3 && clock.viewport.lowerBound>71}
+            try pressTransport("play",in:window)
+            guard clock.viewport.contains(clock.time),abs(clock.viewport.upperBound-clock.viewport.lowerBound-5)<0.001 else {
+                throw DriveFailure("확대 범위 또는 현재 시각 소실")
+            }
+            print("FOLLOW",clock.time,clock.viewport)
+            try await capture("following")
+            s.bench.addSignal("carState.aEgo",to:plot,directory:clock.directory)
+            guard s.bench.root.ids.count==3 else {throw DriveFailure("세 번째 단위 분리 실패")}
+            try await capture("separate")
+            if let extra=s.bench.selected {s.bench.remove(extra)}
+            if actions {
+                try await Task.sleep(for:.milliseconds(550))
+                window.contentView?.layoutSubtreeIfNeeded()
+                window.displayIfNeeded()
+                for n in [2,1,0] {
+                    try await press("plot.removeSignal")
+                    try await wait("범례에서 제거"){s.bench.panels[plot]?.paths.count==n}
+                    try await Task.sleep(for:.milliseconds(150))
+                }
+            } else {
+                for path in s.bench.panels[plot]?.paths ?? [] {s.bench.removeSignal(path,from:plot)}
+            }
+            try await capture("empty-graph")
+            if actions {
+                try await press("plot.addSignal")
+                try await press("signal.search",input:"carState.vEgo")
+                try await press("signal.carState.vEgo")
+                try await wait("신호 선택"){s.bench.panels[plot]?.paths==["carState.vEgo"]}
+            } else {s.bench.addSignal("carState.vEgo",to:plot,directory:clock.directory)}
+            try await wait("다시 추가"){clock.drive?.points("carState.vEgo",in:clock.viewport).isEmpty==false}
+            try await capture("restored")
+            clock.seek(74.45798)
+            try activate("Studio",in:window)
+            s.side[.studio] = .detailOnly
+            s.inspectors[.studio]=true
+            s.studio.addElement("카메라")
+            guard let layer=s.studio.selected else {throw DriveFailure("Studio 카메라 없음")}
+            s.studio.update(layer.id) {
+                $0.birdsEye=true; $0.inference = .camera; $0.inference?.distance=40
+                $0.x=1520; $0.y=460; $0.width=720; $0.height=820
+            }
+            try await wait("Studio 추론 자료"){clock.drive?.slices.contains{$0.id==1 && $0.demand.model}==true}
+            try await capture("studio-projection")
+            print("Native inference and graphs PASS")
+            return
+        }
         if let movie {
             try await measureExport(s, destination: URL(fileURLWithPath: movie))
             return

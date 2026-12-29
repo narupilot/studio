@@ -1,0 +1,129 @@
+import Foundation
+
+/// Absolute positions in the *current* device frame. In particular, vRel
+/// must not be used to advance a vehicle along the road in this frame.
+struct RoadVertex: Equatable {
+    let x,y:Double
+    var acceleration:Double?
+    init(_ x: Double, _ y: Double, _ acceleration: Double? = nil) {
+        self.x=x;self.y=y
+        self.acceleration=acceleration.flatMap{$0.isFinite ? $0:nil}
+    }
+
+    static func ordered(_ values:[Float], acceleration:[Float]=[]) -> [RoadVertex] {
+        var result=[RoadVertex]()
+        result.reserveCapacity(values.count/3)
+        for i in 0..<(values.count/3) {
+            let x=Double(values[3*i]), y=Double(values[3*i+1])
+            guard abs(x)<2000,abs(y)<2000 else {break}
+            guard x>=0 else {continue}
+            if let previous=result.last {
+                if x<previous.x {break}
+                if x==previous.x {continue}
+            }
+            result.append(RoadVertex(x,y,i<acceleration.count ? Double(acceleration[i]):nil))
+        }
+        return result
+    }
+
+    static func interpolate(_ points:[RoadVertex], at x:Double) -> RoadVertex? {
+        guard let first=points.first,x>=first.x else {return nil}
+        if x==first.x {return first}
+        for i in points.indices.dropFirst() where x<=points[i].x {
+            let a=points[i-1],b=points[i]
+            guard b.x>a.x else {return nil}
+            let f=(x-a.x)/(b.x-a.x)
+            var acceleration:Double?
+            if let low=a.acceleration, let high=b.acceleration {acceleration=low+(high-low)*f}
+            return RoadVertex(x,a.y+(b.y-a.y)*f,acceleration)
+        }
+        return nil
+    }
+
+    static func clipped(_ points:[RoadVertex], to limit:Double) -> [RoadVertex] {
+        var result=Array(points.prefix{$0.x<=limit})
+        if let last=result.last,last.x<limit,let end=interpolate(points,at:limit) {result.append(end)}
+        return result
+    }
+}
+
+extension LeadPrediction {
+    var vertices:[RoadVertex] {
+        var vertices=[RoadVertex]()
+        for (i,sample) in points.enumerated() {
+            guard sample.x>0, sample.x<2000, abs(sample.y)<2000, sample.z.isFinite,
+                  i==0 ? sample.z==0 : sample.z>points[i-1].z else {break}
+            if let last=vertices.last,Double(sample.x)<=last.x {break}
+            vertices.append(RoadVertex(Double(sample.x),Double(sample.y),
+                i<accelerations.count ? Double(accelerations[i]):nil))
+        }
+        return vertices
+    }
+}
+
+struct VehiclePath {
+    let target: RadarTarget
+    let relativeAcceleration: Double?
+    let path:[RoadVertex]
+    let modelSlot:Int?
+    var estimated:Bool { modelSlot == nil }
+    var candidate:Bool {target.slot==0}
+
+    init(target:RadarTarget, relative:Double?, velocity:Double?, acceleration:Double?, prediction:LeadPrediction?) {
+        self.target=target
+        relativeAcceleration=relative.flatMap{$0.isFinite ? $0:nil}
+        if let prediction {
+            let points=prediction.vertices
+            if points.count>=2 {
+                path=points
+                modelSlot=prediction.slot
+                return
+            }
+        }
+        modelSlot=nil
+        // Bounded constant-heading projection. No lateral/heading measurement
+        // is provided by a RadarPoint. Stop the extrapolation at zero speed.
+        guard let velocity,velocity.isFinite,velocity>=0,velocity<=85,
+              let acceleration,acceleration.isFinite,abs(acceleration)<=15,
+              velocity>0 || acceleration>0 else {path=[];return}
+        let horizon=acceleration<0 ? min(2,velocity / -acceleration) : 2
+        guard horizon>0 else {path=[];return}
+        path=(0...8).map { i in
+            let t=Double(i)*horizon/8
+            return RoadVertex(target.forward+velocity*t+0.5*acceleration*t*t,target.right,acceleration)
+        }
+    }
+}
+
+extension InferenceFrame {
+    private func prediction(for target:RadarTarget) -> LeadPrediction? {
+        guard let model,radar?.modelNS==model.ns,let prediction=model.leads.first(where:{$0.slot==target.slot-1}),
+              prediction.probability>=0.5, let start=prediction.points.first else {return nil}
+        // An ordinal indicates a hypothesis slot, never a unique vehicle ID.
+        // Radar fusion can override that slot with an entirely different car.
+        let dx=abs(Double(start.x)-target.forward),dy=abs(Double(start.y)-target.right)
+        guard dx<=1.5,dy<=0.65 else {return nil}
+        guard !selected.contains(where:{ other in
+            other.slot != target.slot && abs(Double(start.x)-other.forward)<=1.5 &&
+                abs(Double(start.y)-other.right)<=0.65
+        }) else {return nil}
+        return prediction
+    }
+
+    func vehicles(_ layers:Set<InferenceLayer>) -> [VehiclePath] {
+        var vehicles=[VehiclePath]()
+        for target in selected where layers.contains(target.primary ? .primary:.secondary) {
+            let relative=target.acceleration.flatMap{ a in ego.map{a-$0.acceleration} }
+            vehicles.append(VehiclePath(target:target,relative:relative,velocity:target.velocity,
+                acceleration:target.acceleration,prediction:prediction(for:target)))
+        }
+        if layers.contains(.traffic) {
+            for candidate in traffic {
+                let absolute=candidate.relativeAcceleration.flatMap { slope in trackEgo.map{slope+$0.acceleration} }
+                vehicles.append(VehiclePath(target:candidate.target,relative:candidate.relativeAcceleration,
+                    velocity:candidate.velocity,acceleration:absolute,prediction:nil))
+            }
+        }
+        return vehicles
+    }
+}

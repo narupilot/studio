@@ -3,7 +3,7 @@ import Observation
 
 enum BenchKind: String, Codable, CaseIterable {
     case camera, graph, map, can, prediction
-    var title: String { switch self { case .camera: return "카메라"; case .graph: return "신호 그래프"; case .map: return "경로 지도"; case .can: return "CAN 프레임"; case .prediction: return "모델 경로" } }
+    var title: String { switch self { case .camera: return "카메라"; case .graph: return "신호 그래프"; case .map: return "경로 지도"; case .can: return "CAN 프레임"; case .prediction: return "주행 추론" } }
     var icon: String { switch self { case .camera: return "video"; case .graph: return "waveform.path.ecg"; case .map: return "map"; case .can: return "list.bullet.rectangle"; case .prediction: return "point.topleft.down.curvedto.point.bottomright.up" } }
 }
 
@@ -37,6 +37,14 @@ struct BenchPanel: Codable, Identifiable, Equatable {
     var fill = false
     var statusHUD: Bool?
     var pixels:Bool?
+    // Optional storage keeps 0.3.0 saved layouts decodable.
+    var inference: InferenceSettings?
+    var birdsEye: Bool?
+    var showsInference: Bool { kind == .prediction || (kind == .camera && birdsEye == true) }
+    var inferenceSettings: InferenceSettings {
+        get { inference ?? (kind == .camera ? .camera : .init()) }
+        set { inference = newValue }
+    }
     var zoom = 1.0
     var panX = 0.0
     var panY = 0.0
@@ -144,6 +152,12 @@ struct BenchSnapshot: Codable {
         case 1: root = split(false, make(.camera), make(.camera)); if let id = root.ids.last { panels[id]?.source = "Wide" }
         case 2: root = split(true, make(.graph, ["carState.vEgo"]), make(.graph, ["carState.steeringAngleDeg"]))
         case 3: root = split(true, make(.camera), make(.graph, ["carState.vEgo"]), 0.68)
+        case 6:
+            root = split(false, make(.camera), make(.prediction), 0.57)
+            if let id=root.ids.last {
+                panels[id]?.inference = .camera
+                panels[id]?.inference?.distance=40
+            }
         case 4: root = split(false, make(.camera), split(true, make(.map), make(.graph, ["carState.vEgo", "controlsState.targetSpeed"])), 0.56)
         default: root = make(.camera)
         }
@@ -154,6 +168,14 @@ struct BenchSnapshot: Codable {
         if let data = try? JSONEncoder().encode(BenchSnapshot(root: root, panels: panels)) {
             followsSource = false
             defaults.set(data, forKey: "bench.saved"); markClean(); notice = "작업 공간을 저장했습니다."
+        }
+    }
+    func birdView(_ enabled: Bool, in id: UUID) {
+        guard panels[id]?.kind == .camera else { return }
+        selected=id
+        panels[id]?.birdsEye=enabled
+        if enabled, panels[id]?.inferenceSettings.source == .diagram {
+            panels[id]?.inferenceSettings.source = .blend
         }
     }
     func maximize() {
@@ -178,20 +200,46 @@ struct BenchSnapshot: Codable {
         let node: BenchNode = .split(UUID(), edge.vertical, 0.5, edge.before ? a : b, edge.before ? b : a)
         root = reduced.replacing(target, with: node); selected = moving; maximized = nil
     }
-    func add(_ kind: BenchKind, path: String? = nil, onto target: UUID? = nil) {
+    func add(_ kind: BenchKind, path: String? = nil, onto target: UUID? = nil, below: Bool = false) {
         let p = BenchPanel(kind: kind, paths: path.map { [$0] } ?? [])
         panels[p.id] = p
         if let target = target ?? selected, panels[target] != nil {
-            root = root.replacing(target, with: .split(UUID(), false, 0.5, .leaf(target), .leaf(p.id)))
+            root = root.replacing(target, with: .split(UUID(), below, 0.5, .leaf(target), .leaf(p.id)))
         }
         selected = p.id; maximized = nil
         if let path { record(path) }
     }
-    func addSignal(_ path: String, to id: UUID? = nil) {
-        if let id = id ?? (selected.flatMap{panels[$0]?.kind == .graph ? $0 : nil} ?? root.ids.first{panels[$0]?.kind == .graph}), panels[id]?.kind == .graph {
-            if !(panels[id]?.paths.contains(path) ?? false) { panels[id]?.paths.append(path) }
-            selected = id; record(path)
-        } else { add(.graph, path: path, onto: id) }
+    var activeGraph: UUID? {
+        selected.flatMap { panels[$0]?.kind == .graph ? $0 : nil }
+            ?? root.ids.first { panels[$0]?.kind == .graph }
+    }
+    func addSignal(_ path: String, to target: UUID? = nil, directory: SignalDirectory? = nil) {
+        guard !path.isEmpty else { return }
+        let id = target ?? activeGraph
+        guard let id, let panel = panels[id], panel.kind == .graph else {
+            add(.graph, path: path, onto: target)
+            return
+        }
+        if !panel.paths.contains(path) {
+            func key(_ value: String) -> String {
+                PlotUnits.key(path: value, unit: directory?.byPath[value]?.unit ?? DriveData.unit(value, fields: [:]))
+            }
+            // An unavailable binding is retained in the document but doesn't
+            // consume a visible axis. A third distinct unit gets its own graph.
+            let axes = Set(panel.paths.filter { directory == nil || directory?.byPath[$0] != nil }.map(key))
+            if axes.count >= 2 && !axes.contains(key(path)) {
+                add(.graph, path: path, onto: id, below: true)
+                return
+            }
+            panels[id]?.paths.append(path)
+        }
+        selected = id
+        record(path)
+    }
+    func removeSignal(_ path: String, from id: UUID) {
+        guard panels[id]?.kind == .graph, panels[id]?.paths.contains(path) == true else { return }
+        panels[id]?.paths.removeAll { $0 == path }
+        selected = id
     }
     func record(_ path: String) {
         recent.removeAll { $0 == path }; recent.insert(path, at: 0); recent = Array(recent.prefix(12))

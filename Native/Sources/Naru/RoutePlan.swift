@@ -193,7 +193,10 @@ actor RoutePlan {
     private func window(_ current:SegmentSlice,at t:Double,comparison:DriveData?,
                         demand:StreamDemand) throws -> DriveData {
         var pieces=[current]
-        for neighbor in [current.id-1,current.id+1] {
+        // A hole in the recording is not an end-of-route marker. The two
+        // nearest available files retain their actual times and gap.
+        let neighbors=[ids.last(where:{$0<current.id}),ids.first(where:{$0>current.id})]
+        for neighbor in neighbors.compactMap({$0}) {
             if let slice=cache[neighbor],slice.origin==current.origin,slice.demand.covers(demand) {pieces.append(slice)}
         }
         let end=bounds[ids.last!]?.upperBound
@@ -272,11 +275,11 @@ actor RoutePlan {
         }
         let id=try locate(t,demand:demand)
         let current=try read(id,demand)
-        if neighbors || t>=current.end-0.25, logs[id+1] != nil {
-            do {_ = try read(id+1,demand)} catch is CancellationError {throw CancellationError()}
+        if neighbors || t>=current.end-0.25, let next=ids.first(where:{$0>id}) {
+            do {_ = try read(next,demand)} catch is CancellationError {throw CancellationError()}
             catch { /* A missing neighbor cannot invalidate the focused source. */ }
         }
-        if t>0 && t<=current.start+0.25, logs[id-1] != nil { _ = try? read(id-1,demand) }
+        if t>0 && t<=current.start+0.25, let previous=ids.last(where:{$0<id}) { _ = try? read(previous,demand) }
         try Task.checkCancellation()
         return try window(current,at:t,comparison:comparison,demand:demand)
     }

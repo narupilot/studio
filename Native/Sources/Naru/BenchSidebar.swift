@@ -78,12 +78,13 @@ struct SignalChooser: View {
 struct SignalPicker:View {
     let directory:SignalDirectory
     var optional=false
+    var included=Set<String>()
     let select:(String)->Void
     @State private var query=""
     @FocusState private var focus:Bool
     var body:some View {
         VStack(spacing:8) {
-            TextField("신호 또는 경로 검색",text:$query).textFieldStyle(.roundedBorder).focused($focus)
+            TextField("신호 또는 경로 검색",text:$query).textFieldStyle(.roundedBorder).focused($focus).accessibilityIdentifier("signal.search").reviewControl("signal.search")
                 .onSubmit {if let first=directory.filter(query).first {select(first.path)}}
             if optional {Button("선택 안 함"){select("")}}
             Divider()
@@ -91,12 +92,18 @@ struct SignalPicker:View {
                 SignalSearch(directory:directory,query:query) {field in
                     Button {select(field.path)} label:{
                         HStack(spacing:5) {
+                            if !included.isEmpty {
+                                Image(systemName:included.contains(field.path) ? "checkmark":"plus")
+                                    .accessibilityLabel(included.contains(field.path) ? "표시 중":"추가")
+                                    .foregroundStyle(included.contains(field.path) ? Color.accentColor:Color.secondary)
+                            }
                             Text(field.path).lineLimit(1).truncationMode(.middle)
                                 .font(.system(.caption,design:.monospaced))
                             Spacer()
                             Text(field.unit).font(.caption).foregroundStyle(.secondary)
                         }.contentShape(Rectangle()).padding(.vertical,5)
-                    }.buttonStyle(.plain).help(field.path)
+                    }.buttonStyle(.plain).help(field.path).accessibilityIdentifier("signal."+field.path)
+                        .reviewControl("signal."+field.path)
                 }
             }
         }.padding(12).frame(width:365,height:380).onAppear {focus=true}
@@ -175,7 +182,8 @@ struct BenchSidebar: View {
         }
     }
     private func row(_ signal:BenchSignal)->some View {
-        HStack(spacing:5) {
+        let showing=model.activeGraph.flatMap { model.panels[$0]?.paths.contains(signal.path)==true ? $0:nil }
+        return HStack(spacing:5) {
             VStack(alignment:.leading,spacing:1) {
                 Text(signal.title).font(.system(size:12,weight:.medium)).lineLimit(1).truncationMode(.middle)
                 if !signal.unit.isEmpty || !model.search.isEmpty {
@@ -187,14 +195,23 @@ struct BenchSidebar: View {
             Button {model.favorite(signal.path)} label:{
                 Image(systemName:model.favorites.contains(signal.path) ? "star.fill":"star")
             }.accessibilityLabel("즐겨찾기 전환").help("즐겨찾기")
-            Button {model.addSignal(signal.path)} label:{Image(systemName:"plus")}
-                .accessibilityLabel("그래프에 추가").help("그래프에 추가")
+            Button {
+                if let showing {model.removeSignal(signal.path,from:showing)}
+                else {model.addSignal(signal.path,directory:directory)}
+            } label:{
+                Image(systemName:showing == nil ? "plus":"minus.circle")
+                    .foregroundStyle(showing == nil ? Color.primary:Color.accentColor)
+                    .frame(width:18,height:18).contentShape(Rectangle())
+            }
+            .accessibilityLabel(showing == nil ? "그래프에 추가":"그래프에서 제거")
+            .help(showing == nil ? "그래프에 추가":"그래프에서 제거")
         }.buttonStyle(.plain).padding(.vertical,5).help(signal.path)
         .contentShape(Rectangle())
         .onDrag { NSItemProvider(object: ("bench-signal:" + signal.path) as NSString) }
-        .onTapGesture(count: 2) { model.addSignal(signal.path) }
+        .onTapGesture(count: 2) { model.addSignal(signal.path, directory: directory) }
         .contextMenu {
-            Button("그래프에 추가") { model.addSignal(signal.path) }
+            if let showing {Button("그래프에서 제거") {model.removeSignal(signal.path,from:showing)}}
+            else {Button("그래프에 추가") { model.addSignal(signal.path, directory: directory) }}
             Button("새 그래프에 추가") { model.add(.graph, path: signal.path) }
             Button("Studio에 추가") { sendToStudio(signal.path) }
             Button("즐겨찾기 전환") { model.favorite(signal.path) }
@@ -235,6 +252,10 @@ struct BenchInspector: View {
                 Text(panel.kind.title).font(.system(size: 13, weight: .semibold))
                 switch panel.kind {
                 case .camera:
+                    Toggle("전방 버드아이",isOn:Binding(get:{panel.showsInference},set:{model.birdView($0,in:panel.id)}))
+                    if panel.showsInference {
+                        InferenceInspector(settings:binding(\.inferenceSettings,fallback:.camera))
+                    } else {
                     Picker("카메라", selection: binding(\.source, fallback: "Road")) {
                         ForEach(["Road", "Wide", "Driver","QCamera"], id: \.self) { Text($0).tag($0) }
                     }
@@ -255,6 +276,7 @@ struct BenchInspector: View {
                     Toggle("화면 채우기", isOn: binding(\.fill, fallback: false)).disabled(panel.pixels == true)
                     Text("확대율 \(panel.zoom, specifier: "%.1f")×").font(.caption)
                     Slider(value: binding(\.zoom, fallback: 1), in: 1...4, step: 0.1)
+                    }
                 case .graph:
                     Text("표시 신호").font(.caption).foregroundStyle(.secondary)
                     ForEach(panel.paths, id: \.self) { path in
@@ -262,15 +284,16 @@ struct BenchInspector: View {
                             Text(path).font(.system(size: 10, design: .monospaced))
                             Spacer()
                             Button {
-                                if let id = model.selected { model.panels[id]?.paths.removeAll { $0 == path } }
-                            } label: { Image(systemName: "minus.circle") }.buttonStyle(.plain)
+                                model.removeSignal(path, from: panel.id)
+                            } label: { Image(systemName: "minus.circle") }.buttonStyle(.plain).accessibilityLabel("\(path) 제거")
                         }
                     }
+                    Text("단위가 같으면 같은 축을 씁니다. 세 번째 단위는 새 그래프로 분리합니다.")
+                        .font(.caption).foregroundStyle(.secondary)
                 case .map:
                     Text("재생 위치에 맞춰 경로를 표시합니다.").font(.caption).foregroundStyle(.secondary)
                 case .prediction:
-                    Text("modelV2 · 차량 기준 평면").font(.headline)
-                    Text("전방 거리와 횡방향 위치를 미터 단위로 표시합니다. 영상 투영 보정은 적용하지 않습니다.")
+                    InferenceInspector(settings:binding(\.inferenceSettings,fallback:.init()))
                 case .can:
                     Text("원시 CAN 및 송신 프레임을 검색하고 시간으로 이동합니다.").font(.caption).foregroundStyle(.secondary)
                 }

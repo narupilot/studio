@@ -24,7 +24,7 @@ struct PlaybackControls: NSViewRepresentable {
     @MainActor final class Transport: NSView {
         private enum Action: Int {
             case tracks, previous, play, next, rate, add, markers, smaller, larger, fit, more
-            case fitAnalysis, fitOutput, repeatAnalysis, clearLoop
+            case fitAnalysis, fitOutput, repeatAnalysis, clearLoop, follow
         }
         private static let rates = [0.25, 0.5, 1, 2, 4]
         private let clock: RouteClock
@@ -168,6 +168,7 @@ struct PlaybackControls: NSViewRepresentable {
             case .smaller: clock.zoom(0.7)
             case .larger: clock.zoom(1.4)
             case .fit: clock.fit()
+            case .follow: clock.followPlayhead.toggle()
             case .fitAnalysis: clock.fitSelection(.analysis)
             case .fitOutput: clock.fitSelection(.output)
             case .repeatAnalysis: clock.copyRange(from: .analysis, to: .loop)
@@ -207,6 +208,7 @@ struct PlaybackControls: NSViewRepresentable {
                     item("전체 구간 맞춤", .fit)
                     menu.addItem(.separator())
                 }
+                item("재생 위치 따라가기", .follow).state = clock.followPlayhead ? .on : .off
                 item("분석 구간 맞춤", .fitAnalysis, enabled: clock.range(.analysis) != nil)
                 item("내보내기 구간 맞춤", .fitOutput, enabled: clock.range(.output) != nil)
                 menu.addItem(.separator())

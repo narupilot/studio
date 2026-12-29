@@ -2,10 +2,10 @@
 
 comma 및 openpilot 계열의 주행 원본에서 영상과 신호를 함께 보고, 분석하고, 편집한 장면을 영상으로 저장하는 macOS 앱입니다. Apple Silicon과 macOS 26 이상이 필요합니다.
 
-[정식 릴리스](https://github.com/narupilot/studio/releases/latest) · [사용법과 빌드](Native/README.md) · [스트리밍 구조와 실측](Native/Streaming.md) · [버전별 변경사항](Native/Changes)
+[정식 릴리스](https://github.com/narupilot/studio/releases/latest) · [사용법과 빌드](Native/README.md) · [주행 추론과 그래프](Native/Inference.md) · [스트리밍 구조와 실측](Native/Streaming.md) · [버전별 변경사항](Native/Changes)
 
 - **Library**에서 폴더와 외장 디스크의 원본을 참조하거나 복사합니다. ZIP도 가져올 수 있습니다.
-- **Workbench**에서 주행을 열고, 카메라와 그래프를 같은 시각으로 탐색합니다. 필요한 신호를 검색해 그래프에 넣고 구간 통계나 주파수 분석을 실행합니다.
+- **Workbench**에서 카메라와 그래프를 같은 시각으로 탐색합니다. 전방 버드아이에서 경로, 차선, 주변 차량을 확인하고 그래프에 신호를 추가하거나 제거합니다. 구간 통계와 주파수 분석도 지원합니다.
 - **Studio**에서 카메라와 그래프, 수치, 텍스트를 배치합니다. 미리보기와 MP4 출력은 같은 장면을 사용합니다.
 
 주행 데이터는 로컬에서 처리합니다. 원본을 변경하거나 기기에 전용 소프트웨어를 설치하지 않습니다. 기기에서 직접 가져오려면 사용자가 인증한 연결이 필요합니다. 차량 영상, GPS, 운전자 카메라 등 개인정보가 포함된 자료를 공유하기 전에 내용을 확인하세요.

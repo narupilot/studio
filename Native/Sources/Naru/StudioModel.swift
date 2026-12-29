@@ -25,6 +25,9 @@ struct StudioItem: Identifiable, Codable, Equatable, Sendable {
     var fillCamera:Bool?
     var cropZoom:Double?
     var traceSeconds:Double?
+    var birdsEye:Bool?
+    var inference:InferenceSettings?
+    var projectsRoad:Bool {kind=="카메라" && birdsEye==true}
     var bounds: CGRect { CGRect(x: x-width/2, y: y-height/2, width: width, height: height) }
     var visualBounds: CGRect {
         let radians = rotation * .pi / 180

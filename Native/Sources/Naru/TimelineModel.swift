@@ -73,6 +73,7 @@ struct RouteMarker: Identifiable, Equatable {
     var panelError:String?
     private(set) var time = 0.0 {
         didSet {
+            if followPlayhead { revealPlayhead() }
             moved?(time)
             for handler in consumers.values { handler(time) }
         }
@@ -104,6 +105,25 @@ struct RouteMarker: Identifiable, Equatable {
         analysis=trim(analysis);output=trim(output);loop=loop.map(trim)
         viewport=trim(viewport)
         if time>end {seek(end)}
+    }
+    // Linked graphs and the timeline move together. Advance by overlapping
+    // pages so navigation doesn't start a new range query on every display tick.
+    var followPlayhead = true {
+        didSet { if followPlayhead { revealPlayhead() } }
+    }
+    nonisolated static func following(_ range: ClosedRange<Double>, time: Double, duration: Double, playing: Bool = true) -> ClosedRange<Double> {
+        guard duration.isFinite, duration > 0, time.isFinite else { return range }
+        let width = min(duration, range.upperBound - range.lowerBound)
+        guard width > 0, width < duration else { return 0...duration }
+        // A paused click near the right edge must not move the target under
+        // the pointer. Only playing sessions advance before leaving the page.
+        guard time < range.lowerBound || time > range.lowerBound + (playing ? 0.86 : 1) * width else { return range }
+        let start = min(max(0, time - 0.22 * width), duration - width)
+        return start...(start + width)
+    }
+    private func revealPlayhead() {
+        let next = Self.following(storedViewport, time: time, duration: duration, playing: playing)
+        if next != storedViewport { storedViewport = next }
     }
     private var storedViewport: ClosedRange<Double> = 0...480
     var viewport: ClosedRange<Double> {
@@ -194,6 +214,7 @@ struct RouteMarker: Identifiable, Equatable {
         self.duration = duration.isFinite ? max(0, duration) : 0
         jump(0)
         viewport = 0...self.duration
+        followPlayhead = true
         analysis = min(180, self.duration)...min(275, self.duration)
         output = min(200, self.duration)...min(260, self.duration)
         loop = nil
@@ -354,11 +375,12 @@ struct RouteMarker: Identifiable, Equatable {
     }
 
     func pan(_ seconds: Double) {
-        guard seconds.isFinite else { return }
+        guard seconds.isFinite, seconds != 0, viewport != 0...duration else { return }
+        followPlayhead = false
         setViewport((viewport.lowerBound + seconds)...(viewport.upperBound + seconds))
     }
 
-    func fit() { viewport = 0...duration }
+    func fit() { viewport = 0...duration; followPlayhead = true }
 
     func fitSelection(_ kind: RouteRangeKind = .analysis) {
         guard let selection = range(kind) else { return }

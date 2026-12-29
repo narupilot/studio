@@ -14,6 +14,9 @@ struct StudioScene: Sendable, Equatable {
     static func channels(_ items:[StudioItem]) -> Set<String> {
         Set(items.filter { $0.visible && !$0.path.isEmpty && !["카메라","텍스트","도형"].contains($0.kind) }.map(\.path))
     }
+    static func needsModels(_ items:[StudioItem]) -> Bool {
+        items.contains{$0.visible && $0.projectsRoad}
+    }
     static func traceLength(_ items:[StudioItem]) -> Double {
         items.lazy.filter { $0.visible && $0.kind == "그래프" }.map { min(120,max(1,$0.traceSeconds ?? 30)) }.max() ?? 0
     }
@@ -163,7 +166,24 @@ struct StudioScene: Sendable, Equatable {
         let r = CGRect(x: 0, y: 0, width: item.width, height: item.height)
         let tint = color(item.color)
         let shape = CGPath(roundedRect: r, cornerWidth: 16, cornerHeight: 16, transform: nil)
-        if item.kind == "카메라" {
+        if item.projectsRoad {
+            guard let drive else {slate(r,ctx:ctx);return}
+            // Render in document units, independent of the editor zoom and
+            // output size. No view capture, panel UI or inspector in the scene.
+            let scale=max(1,r.height/540)
+            let logical=CGSize(width:r.width/scale,height:r.height/scale)
+            let request=RoadScene(drive:drive,time:time,settings:item.inference ?? .camera,
+                                  size:logical,scale:scale)
+            let picture=try request.draw()
+            image(picture.image,in:r,ctx:ctx)
+            if let note=picture.note {
+                let height=min(r.height,22*scale)
+                ctx.setFillColor(CGColor(gray:0,alpha:0.78))
+                ctx.fill(CGRect(x:0,y:r.maxY-height,width:r.width,height:height))
+                text(picture.source.title+" · "+note,at:CGPoint(x:6,y:r.maxY-height*0.3),
+                     size:height*0.58,color:CGColor(gray:1,alpha:1),in:ctx,maxWidth:max(1,r.width-12))
+            }
+        } else if item.kind == "카메라" {
             try camera(item.path, at: time, rect: r, fill: item.fillCamera == true, zoom: item.cropZoom ?? 1, ctx: ctx)
         } else if item.kind == "도형" {
             ctx.setFillColor(tint); ctx.addPath(shape); ctx.fillPath()

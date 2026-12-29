@@ -58,6 +58,7 @@ final class DriveData: Sendable {
         canPackets = active?.packets ?? []
         var info=[String:String](), fields=available, positions=[GPSPoint](), frames=[FrameStamp]()
         var columns=history
+        var lastSegments=[String:Int]()
         var count=0
         for slice in ordered {
             try Task.checkCancellation()
@@ -71,9 +72,17 @@ final class DriveData: Sendable {
             for (path,points) in slice.samples {
                 if fields[path] == nil {fields[path]=""}
                 if let previous = columns[path]?.last, let first = points.first {
+                    let boundary = columns[path]?.count ?? 0
                     columns[path,default:[]].append(contentsOf:points)
+                    // LOD preserves true endpoints. Mark the seam here before
+                    // spacing inside an already reduced tile loses its meaning.
+                    if overviewCoverage != nil,
+                       first.t - previous.t > 0.5 || lastSegments[path] != slice.id-1 {
+                        columns[path]?[boundary].startsRun = true
+                    }
                     if first.t < previous.t {columns[path]?.sort {$0.t < $1.t}}
                 } else {columns[path] = points}
+                if !points.isEmpty {lastSegments[path]=slice.id}
             }
         }
         info["eventCount"]=String(count)
@@ -96,20 +105,7 @@ final class DriveData: Sendable {
     }
 
     func model(at time:Double) -> [String:[[Double]]] {
-        guard time.isFinite, time>=0, time<=duration else {return [:]}
-        var latest: ModelSample?
-        for slice in slices where !slice.models.isEmpty && slice.start<=time && slice.end>=time-0.15 {
-            let models=slice.models
-            var lo=0,hi=models.count
-            while lo<hi {
-                let mid=(lo+hi)/2
-                if Double(models[mid].ns-slice.origin)*1e-9 <= time {lo=mid+1} else {hi=mid}
-            }
-            if lo>0 {
-                let chosen=models[lo-1]
-                if time-Double(chosen.ns-slice.origin)*1e-9 <= 0.15, chosen.ns > (latest?.ns ?? -1) {latest=chosen}
-            }
-        }
+        let latest = inference(at: time).model
         return latest?.lines.mapValues { raw in
             stride(from:0,to:raw.count,by:3).map { i in [Double(raw[i]),Double(raw[i+1]),Double(raw[i+2])] }
         } ?? [:]
@@ -117,11 +113,40 @@ final class DriveData: Sendable {
 
     static func unit(_ path:String, fields:[String:String]) -> String {
         switch path {
-        case "carState.vEgo","carState.vEgoRaw","carState.vEgoCluster":return "m/s"
-        case "carState.aEgo":return "m/s²"
-        case "carState.steeringAngleDeg":return "°"
-        case "carState.steeringRateDeg":return "°/s"
-        default:return fields[path] ?? ""
+        case "carState.vEgo", "carState.vEgoRaw", "carState.vEgoCluster", "carState.cruiseState.speed",
+             "carState.cruiseState.speedCluster", "carState.wheelSpeeds.fl", "carState.wheelSpeeds.fr",
+             "carState.wheelSpeeds.rl", "carState.wheelSpeeds.rr", "carControl.actuators.speed",
+             "carOutput.actuatorsOutput.speed", "gpsLocation.speed", "gpsLocationExternal.speed": return "m/s"
+        case "carState.vCruise", "carState.vCruiseCluster": return "km/h"
+        case "carState.aEgo", "carControl.actuators.accel", "carOutput.actuatorsOutput.accel", "longitudinalPlan.aTarget": return "m/s²"
+        case "carState.steeringAngleDeg", "carState.steeringAngleOffsetDeg", "carControl.actuators.steeringAngleDeg",
+             "carOutput.actuatorsOutput.steeringAngleDeg", "gpsLocation.bearingDeg", "gpsLocationExternal.bearingDeg",
+             "gpsLocation.latitude", "gpsLocation.longitude", "gpsLocationExternal.latitude", "gpsLocationExternal.longitude": return "°"
+        case "carState.steeringRateDeg": return "°/s"
+        case "gpsLocation.altitude", "gpsLocationExternal.altitude": return "m"
+        case "carState.yawRate": return "rad/s"
+        default:
+            if let unit = fields[path], !unit.isEmpty { return unit }
+            if path.hasPrefix("radarState.leadOne.") || path.hasPrefix("radarState.leadTwo.") ||
+                path.hasPrefix("radarTracks.points.") {
+                switch path.split(separator: ".").last {
+                case "dRel", "yRel": return "m"
+                case "vRel", "vLead", "vLeadK": return "m/s"
+                case "aLeadK": return "m/s²"
+                default: break
+                }
+            }
+            if path.hasPrefix("modelV2.") {
+                let parts = path.split(separator: ".")
+                if parts.count >= 4, let component = parts.dropLast().last, Int(parts.last ?? "") != nil {
+                    if component == "t" { return "s" }
+                    if ["position", "laneLines", "roadEdges", "leadsV3"].contains(parts[1]),
+                       ["x","y","z","xStd","yStd","zStd"].contains(component) { return "m" }
+                    if parts[1] == "velocity" || (parts[1] == "leadsV3" && (component == "v" || component == "vStd")) { return "m/s" }
+                    if parts[1] == "acceleration" || (parts[1] == "leadsV3" && (component == "a" || component == "aStd")) { return "m/s²" }
+                }
+            }
+            return ""
         }
     }
     func unit(_ path:String) -> String {Self.unit(path,fields:units)}
@@ -143,9 +168,11 @@ final class DriveData: Sendable {
     /// Each pixel bucket retains its endpoints and extrema in measurement order.
     /// Explicit run boundaries survive reduction even on a long viewport.
     func series(_ path:String,in range:ClosedRange<Double>,pixels:Int) -> [SamplePoint] {
-        Self.reduce(samples(path,in:range),in:range,pixels:pixels)
+        Self.reduce(samples(path,in:range),in:range,pixels:pixels,raw:overviewCoverage == nil)
     }
-    static func reduce(_ data:ArraySlice<SamplePoint>,in range:ClosedRange<Double>,pixels:Int) -> [SamplePoint] {
+    // Infer gaps once on raw measurements. A decimated pair two seconds
+    // apart can represent hundreds of uninterrupted samples in the source.
+    static func reduce(_ data:ArraySlice<SamplePoint>,in range:ClosedRange<Double>,pixels:Int,raw:Bool=true) -> [SamplePoint] {
         guard !data.isEmpty else {return []}
         let bins=max(1,min(8192,pixels))
         let factor=Double(bins)/max(1e-9,range.upperBound-range.lowerBound)
@@ -164,7 +191,7 @@ final class DriveData: Sendable {
         for i in data.indices {
             let point=data[i]
             let bin=Int((point.t-range.lowerBound)*factor)
-            let split=point.startsRun || (i>data.startIndex && point.t-data[i-1].t>0.5)
+            let split=point.startsRun || (raw && i>data.startIndex && point.t-data[i-1].t>0.5)
             if i==data.startIndex || bin != bucket || split {
                 if i>data.startIndex {flush(i-1)}
                 start=i; low=i; high=i; bucket=bin; gap=split

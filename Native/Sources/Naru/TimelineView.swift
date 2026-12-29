@@ -229,7 +229,10 @@ struct RouteTimeline: View {
             Canvas { context, size in
                 let span = axis.range.upperBound - axis.range.lowerBound
                 let steps: [Double] = [0.1, 0.25, 0.5, 1, 2, 5, 10, 15, 30, 60, 120, 300, 600, 1800]
-                let major = steps.first { $0 >= span * 65 / max(1, size.width) } ?? 1800
+                let digits=RouteClock.timestamp(axis.range.upperBound,precise:true).count
+                let spacing=max(65,CGFloat(digits)*6+18)
+                let major = steps.first { $0 >= span * spacing / max(1, size.width) } ?? 1800
+                var lastLabelX = -CGFloat.infinity
                 let minor = major / 5
                 guard minor > 0 else { return }
                 var tick = ceil(axis.range.lowerBound / minor) * minor
@@ -243,8 +246,13 @@ struct RouteTimeline: View {
                     context.stroke(line, with: .color(.secondary.opacity(isMajor ? 0.65 : 0.28)), lineWidth: 1)
                     if isMajor {
                         let label = major < 1 ? RouteClock.timestamp(tick, precise: true) : RouteClock.timestamp(tick)
-                        context.draw(Text(label).font(.system(size: 9, design: .monospaced)).foregroundColor(.secondary),
-                                     at: CGPoint(x: min(size.width - 22, max(22, x)), y: 10))
+                        let margin=CGFloat(label.count)*3+2
+                        let center=min(size.width-margin,max(margin,x))
+                        if center-lastLabelX >= margin*2 + 4 {
+                            context.draw(Text(label).font(.system(size: 9, design: .monospaced)).foregroundColor(.secondary),
+                                         at: CGPoint(x:center,y:10))
+                            lastLabelX=center
+                        }
                     }
                     tick += minor
                     count += 1
@@ -544,7 +552,7 @@ private struct TrackTimelineLane: View {
 }
 
 /// Receives trackpad pan and command-scroll / pinch zoom within the timeline.
-private struct TimelineScrollInput: NSViewRepresentable {
+struct TimelineScrollInput: NSViewRepresentable {
     var onScroll: (Double, Double, Bool, Double) -> Void
     func makeNSView(context: Context) -> ScrollMonitorView {
         let view = ScrollMonitorView()
@@ -555,7 +563,7 @@ private struct TimelineScrollInput: NSViewRepresentable {
     static func dismantleNSView(_ view: ScrollMonitorView, coordinator: ()) { view.stop() }
 }
 
-private final class ScrollMonitorView: NSView {
+final class ScrollMonitorView: NSView {
     var onScroll: ((Double, Double, Bool, Double) -> Void)?
     private var monitor: Any?
 
@@ -566,7 +574,7 @@ private final class ScrollMonitorView: NSView {
         stop()
         guard window != nil else { return }
         monitor = NSEvent.addLocalMonitorForEvents(matching: [.scrollWheel, .magnify]) { [weak self] event in
-            guard let self, let window = self.window, event.window === window else { return event }
+            guard let self, let window = self.window, event.window === window, !self.isHiddenOrHasHiddenAncestor else { return event }
             let point = self.convert(event.locationInWindow, from: nil)
             guard self.bounds.contains(point) else { return event }
             if event.type == .magnify {

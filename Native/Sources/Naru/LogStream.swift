@@ -41,6 +41,12 @@ struct Capture: Sendable {
 struct ModelSample: Sendable {
     let ns: Int64
     var lines: [String: [Float]]
+    var roadID, wideID: Int?
+    var leads: [LeadPrediction] = []
+    var laneProbabilities = [Float]()
+    var edgeDeviations = [Float]()
+    var accelerations = [Float]()
+    var velocities = [Float]()
 }
 
 struct SegmentSlice: Sendable {
@@ -57,6 +63,10 @@ struct SegmentSlice: Sendable {
     let gps: [GPSPoint]
     let packets: [CANPacket]
     let models: [ModelSample]
+    var perception = PerceptionIndex()
+    // Only overview slices carry a display resolution. They are never used as
+    // original measurements, including when reusing an overlapping viewport.
+    var overview: OverviewDetail? = nil
     var start: Double { Double(startNS - origin) * 1e-9 }
     var end: Double { Double(endNS - origin) * 1e-9 }
 }
@@ -79,6 +89,8 @@ final class LogStream {
     private var fixes = [(Int64, Double, Double)]()
     private var packets = [(Int64, CANPacket)]()
     private var models = [ModelSample]()
+    private var perception = PerceptionIndex()
+    private var perceptionPoints = 0
     private var addresses = Set<UInt64>()
     private var selectedAddresses = Set<UInt64>()
     private var entries = 0
@@ -129,12 +141,99 @@ final class LogStream {
             }
         }
         if demand.model {
+            output.model = { ctx, ns, road, wide in
+                let stream=LogStream.owner(ctx)
+                guard stream.models.count < 12_000 else {stream.overflow=true; return}
+                stream.models.append(ModelSample(ns:ns, lines:[:], roadID:road >= 0 ? Int(road) : nil,
+                                                 wideID:wide >= 0 ? Int(wide) : nil))
+            }
+            output.profile = { ctx, channel, values, count in
+                let stream=LogStream.owner(ctx)
+                guard !stream.overflow, let i=stream.models.indices.last, count > 0 else {return}
+                let samples=Array(UnsafeBufferPointer(start:values,count:count))
+                switch channel {
+                case 0: stream.models[i].laneProbabilities=samples
+                case 1: stream.models[i].edgeDeviations=samples
+                case 2: stream.models[i].accelerations=samples
+                case 3: stream.models[i].velocities=samples
+                default: break
+                }
+            }
+            output.motion = { ctx, ns, velocity, acceleration, brake in
+                let stream=LogStream.owner(ctx)
+                guard stream.perception.motion.count < 64_000 else {stream.overflow=true; return}
+                stream.perception.motion.append(EgoMotion(ns:ns,velocity:Double(velocity),
+                    acceleration:Double(acceleration),braking:brake != 0))
+            }
+            output.status = { ctx, ns, state, available in
+                let stream=LogStream.owner(ctx)
+                guard stream.perception.status.count < 64_000 else {stream.overflow=true; return}
+                stream.perception.status.append(DrivingState(ns:ns,mode:DrivingMode(rawValue:Int(state)),
+                    available:available != 0))
+            }
+            output.torque = { ctx, ns, value in
+                let stream=LogStream.owner(ctx)
+                guard stream.perception.steering.count < 64_000 else {stream.overflow=true; return}
+                stream.perception.steering.append(SteeringSample(ns:ns,torque:Double(value)))
+            }
+            output.planning = { ctx, ns, value in
+                let stream=LogStream.owner(ctx)
+                guard stream.perception.planning.count < 12_000 else {stream.overflow=true; return}
+                stream.perception.planning.append(PlanningSample(ns:ns,e2e:value == 1))
+            }
             output.line = { ctx, time, group, line, values, count in
                 let stream = LogStream.owner(ctx)
-                guard stream.models.count < 12_000 else {stream.overflow = true; return}
-                if stream.models.last?.ns != time {stream.models.append(ModelSample(ns:time, lines:[:]))}
+                guard !stream.overflow, stream.models.last?.ns == time, count > 0 else { return }
+                stream.perceptionPoints += count/3
+                guard stream.perceptionPoints <= LogStream.limit else { stream.overflow=true; return }
                 let key = ["position","laneLines","roadEdges"][Int(group)] + String(line)
                 stream.models[stream.models.count-1].lines[key] = Array(UnsafeBufferPointer(start:values, count:count))
+            }
+            output.lead = { ctx, slot, probability, offset, points, count in
+                let stream=LogStream.owner(ctx)
+                guard !stream.overflow, !stream.models.isEmpty, (0...1).contains(probability),
+                      offset.isFinite, offset >= 0, let points, count > 0,
+                      points[0].x.isFinite, points[0].x > 0, points[0].y.isFinite else { return }
+                stream.perceptionPoints += count
+                guard stream.perceptionPoints <= LogStream.limit else { stream.overflow=true; return }
+                var path=[SIMD3<Float>]()
+                var acceleration=[Float]()
+                for point in UnsafeBufferPointer(start:points,count:count) {
+                    guard point.x.isFinite, point.y.isFinite, point.x > 0 else { break }
+                    if !path.isEmpty && !(point.time.isFinite && point.time > path.last!.z) { break }
+                    path.append(SIMD3(point.x,point.y,point.time))
+                    if acceleration.count+1 == path.count && point.acceleration.isFinite {acceleration.append(point.acceleration)}
+                }
+                let lead=LeadPrediction(slot:Int(slot), probability:probability, offset:offset,
+                                        points:path,accelerations:acceleration)
+                stream.models[stream.models.count-1].leads.append(lead)
+            }
+            output.radar = { ctx, ns, modelNS, selected, targets, count in
+                let stream=LogStream.owner(ctx)
+                stream.perceptionPoints += count
+                guard stream.perceptionPoints <= LogStream.limit,
+                      stream.perception.selected.count + stream.perception.returns.count < 32_000 else {
+                    stream.overflow=true; return
+                }
+                let values=UnsafeBufferPointer(start:targets,count:count).compactMap { entry -> RadarTarget? in
+                    guard entry.distance.isFinite,entry.distance>0,entry.left.isFinite,entry.speed.isFinite else {return nil}
+                    return RadarTarget(slot:Int(entry.slot), track:entry.tracked != 0 ? entry.track : nil,
+                                       distance:entry.distance, left:entry.left, speed:entry.speed,
+                                       velocity:entry.velocity.isFinite ? Double(entry.velocity):nil,
+                                       acceleration:entry.acceleration.isFinite ? Double(entry.acceleration):nil)
+                }
+                let record=RadarSample(ns:ns,modelNS:modelNS,targets:values)
+                if selected != 0 {stream.perception.selected.append(record)}
+                else {stream.perception.returns.append(record)}
+            }
+            output.calibration = { ctx,ns,c in
+                let stream=LogStream.owner(ctx)
+                guard stream.perception.calibration.count < 12_000 else {stream.overflow=true;return}
+                let wide=SIMD3(Double(c.wideRoll), Double(c.widePitch), Double(c.wideYaw))
+                stream.perception.calibration.append(RoadCalibration(ns:ns,
+                    rotation:SIMD3(Double(c.roll),Double(c.pitch),Double(c.yaw)),
+                    wideRotation:c.hasWide != 0 && RoadCalibration.plausible(wide) ? wide:nil,
+                    height:c.valid != 0 ? Double(c.height):0))
             }
         }
         var error = [CChar](repeating: 0, count: 512)
@@ -216,10 +315,13 @@ final class LogStream {
             series[path] = points
         }
         let orderedPackets=bounds.regressions == 0 ? packets : packets.sorted { $0.0 < $1.0 }
+        let orderedModels = bounds.regressions == 0 ? models : models.sorted { $0.ns < $1.ns }
+        var index = perception
+        if demand.model { index.index(orderedModels) }
         return SegmentSlice(id:id,demand:demand,origin:base,startNS:bounds.start,endNS:bounds.end,
             complete:complete, info:info, units:units, samples:series, captures:frames,
             gps:fixes.map { GPSPoint(t:seconds($0.0),lat:$0.1,lon:$0.2) },
             packets:orderedPackets.map { time,p in CANPacket(t:seconds(time),sent:p.sent,bus:p.bus,address:p.address,data:p.data) },
-            models:models.sorted { $0.ns < $1.ns })
+            models:orderedModels,perception:index)
     }
 }

@@ -100,6 +100,7 @@ struct NaruLog {
     NaruOutput sink;
     NaruBounds bounds{};
     int64_t previous = 0;
+    int sensors[2] = {-1, -1};
     std::vector<uint64_t> words;
     std::unordered_map<std::string, std::vector<Path>> selections;
     std::unordered_map<uint16_t, Service> services;
@@ -157,6 +158,22 @@ struct NaruLog {
             bounds.end = std::max(bounds.end, t);
         }
         if (event.getValid()) handle(event, t);
+        // A calibration lost or rejected by the device must invalidate the
+        // previous ground transform, even though normal invalid events are skipped.
+        else if (sink.calibration && event.which() == Event::EXTRINSICS_CALIBRATION)
+            sink.calibration(sink.context, t, NaruCalibration{});
+        else if (sink.radar && (event.which() == Event::RADAR_STATE || event.which() == Event::RADAR_TRACKS))
+            sink.radar(sink.context, t, 0, event.which() == Event::RADAR_STATE, nullptr, 0);
+        else if (sink.model && event.which() == Event::MODEL_V2)
+            sink.model(sink.context, t, -1, -1);
+        else if (sink.motion && event.which() == Event::CAR_STATE)
+            sink.motion(sink.context, t, NAN, NAN, 0);
+        else if (sink.status && event.which() == Event::SELFDRIVE_STATE)
+            sink.status(sink.context, t, -1, 0);
+        else if (sink.torque && event.which() == Event::CAR_OUTPUT)
+            sink.torque(sink.context, t, NAN);
+        else if (sink.planning && event.which() == Event::LONGITUDINAL_PLAN)
+            sink.planning(sink.context, t, -1);
         return true;
     }
 
@@ -186,6 +203,16 @@ struct NaruLog {
                     sink.meta(ctx, "initWallTimeNS", std::to_string(info.getWallTimeNanos()).c_str());
                     sink.meta(ctx, "initMonoTimeNS", std::to_string(t).c_str());
                 }
+                if (sink.model) {
+                    auto params = info.getParams().getEntries();
+                    for (unsigned i = 0; i < std::min(params.size(), 4096u); ++i) {
+                        if (params[i].getKey() != "AlphaLongitudinalEnabled") continue;
+                        auto value = params[i].getValue();
+                        if (value.size() == 1 && (value[0] == '0' || value[0] == '1'))
+                            sink.meta(ctx, "alphaLong", value[0] == '1' ? "1" : "0");
+                        break;
+                    }
+                }
                 sink.meta(ctx, "version", info.getVersion().cStr());
                 sink.meta(ctx, "gitCommit", info.getGitCommit().cStr());
                 sink.meta(ctx, "gitBranch", info.getGitBranch().cStr());
@@ -194,8 +221,39 @@ struct NaruLog {
                 }
                 break;
             }
-            case Event::CAR_PARAMS:
-                if (sink.meta) sink.meta(ctx, "carFingerprint", event.getCarParams().getCarFingerprint().cStr());
+            case Event::CAR_PARAMS: {
+                auto params = event.getCarParams();
+                if (sink.meta) sink.meta(ctx, "carFingerprint", params.getCarFingerprint().cStr());
+                if (sink.meta && sink.model)
+                    sink.meta(ctx, "longitudinal", params.getAlphaLongitudinalAvailable() ? "alpha" :
+                              (params.getOpenpilotLongitudinalControl() ? "1" : "0"));
+                break;
+            }
+            case Event::CAR_STATE: {
+                if (!sink.motion) break;
+                auto car = event.getCarState();
+                if (car.getCanValid())
+                    sink.motion(ctx, t, car.getVEgo(), car.getAEgo(), car.getBrakePressed());
+                else sink.motion(ctx, t, NAN, NAN, 0);
+                break;
+            }
+            case Event::CAR_OUTPUT:
+                if (sink.torque) {
+                    auto output = event.getCarOutput();
+                    sink.torque(ctx, t, output.hasActuatorsOutput() ? output.getActuatorsOutput().getTorque() : NAN);
+                }
+                break;
+            case Event::SELFDRIVE_STATE: {
+                if (!sink.status) break;
+                auto ss = event.getSelfdriveState();
+                using State = cereal::SelfdriveState::OpenpilotState;
+                bool override = ss.getState() == State::PRE_ENABLED || ss.getState() == State::OVERRIDING;
+                sink.status(ctx, t, override ? 2 : ss.getEnabled() ? 1 : 0, ss.getEnabled() || ss.getEngageable());
+                break;
+            }
+            case Event::LONGITUDINAL_PLAN:
+                if (sink.planning) sink.planning(ctx, t, event.getLongitudinalPlan().getLongitudinalPlanSource() ==
+                    cereal::LongitudinalPlan::LongitudinalPlanSource::E2E);
                 break;
             case Event::CAN:
             case Event::SENDCAN: {
@@ -210,15 +268,104 @@ struct NaruLog {
                 }
                 break;
             }
+            case Event::NARROW_ROAD_CAMERA_STATE:
+            case Event::WIDE_ROAD_CAMERA_STATE: {
+                if (!sink.calibration || !sink.meta) break;
+                const bool wide = event.which() == Event::WIDE_ROAD_CAMERA_STATE;
+                auto state = wide ? event.getWideRoadCameraState() : event.getNarrowRoadCameraState();
+                const int sensor = int(state.getSensor());
+                // The sensor is a property of the stream. Do not silently guess
+                // a single lens if the recorded source changes within a segment.
+                auto& knownSensor = sensors[wide];
+                if (knownSensor == sensor || knownSensor == -2) break;
+                knownSensor = knownSensor == -1 ? sensor : -2;
+                sink.meta(ctx, wide ? "wideSensor" : "roadSensor", std::to_string(knownSensor).c_str());
+                break;
+            }
+            case Event::EXTRINSICS_CALIBRATION: {
+                if (!sink.calibration) break;
+                auto data = event.getExtrinsicsCalibration();
+                auto r = data.getRpyCalib(), w = data.getWideFromDeviceEuler(), h = data.getHeight();
+                NaruCalibration c{};
+                if (data.getCalStatus() == cereal::ExtrinsicsCalibration::Status::CALIBRATED &&
+                    r.size() == 3 && h.size() >= 1) {
+                    c.roll = r[0]; c.pitch = r[1]; c.yaw = r[2]; c.height = h[0]; c.valid = 1;
+                    if (w.size() == 3) {
+                        c.wideRoll = w[0]; c.widePitch = w[1]; c.wideYaw = w[2]; c.hasWide = 1;
+                    }
+                }
+                sink.calibration(ctx, t, c);
+                break;
+            }
+            case Event::RADAR_STATE: {
+                if (!sink.radar) break;
+                auto state = event.getRadarState();
+                NaruTarget targets[2];
+                size_t n = 0;
+                auto append = [&](int slot, cereal::RadarState::LeadData::Reader data) {
+                    if (!data.getPresent()) return;
+                    const int id = data.getRadarTrackId();
+                    targets[n++] = {uint64_t(std::max(0, id)), data.getDRel(), data.getYRel(),
+                                    data.getVRel(), data.getVLeadK(), data.getALeadK(), slot, data.getRadar() && id >= 0};
+                };
+                append(1, state.getLeadOne());
+                append(2, state.getLeadTwo());
+                sink.radar(ctx, t, int64_t(state.getMdMonoTime()), 1, targets, n);
+                break;
+            }
+            case Event::RADAR_TRACKS: {
+                if (!sink.radar) break;
+                const auto data = event.getRadarTracks();
+                auto errors = data.getErrors();
+                if (errors.getRadarFault() || errors.getCanError() || errors.getWrongConfig() ||
+                    errors.getRadarUnavailableTemporary()) { sink.radar(ctx,t,0,0,nullptr,0); break; }
+                const auto tracks = data.getPoints();
+                // Never interpret raw radar returns as classified vehicles.
+                if (tracks.size() > 2048) { sink.radar(ctx,t,0,0,nullptr,0); break; }
+                std::vector<NaruTarget> points;
+                points.reserve(tracks.size());
+                for (auto track : tracks) {
+                    points.push_back({track.getTrackId(), track.getDRel(), track.getYRel(), track.getVRel(), NAN, NAN, 0, 1});
+                }
+                sink.radar(ctx,t,0,0,points.data(),points.size());
+                break;
+            }
             case Event::MODEL_V2: {
-                if (!sink.line) break;
+                if (!sink.model || !sink.line) break;
                 auto model = event.getModelV2();
+                sink.model(ctx, t, model.getFrameId(), model.getFrameIdExtra());
+                if (sink.profile) {
+                    auto profile = [&](int field, auto array, unsigned limit) {
+                        float values[128];
+                        unsigned n = std::min(limit, array.size());
+                        for (unsigned i = 0; i < n; ++i) values[i] = array[i];
+                        if (n) sink.profile(ctx, field, values, n);
+                    };
+                    profile(0, model.getLaneLineProbs(), 8);
+                    profile(1, model.getRoadEdgeStds(), 8);
+                    profile(2, model.getAcceleration().getX(), 128);
+                    profile(3, model.getVelocity().getX(), 128);
+                }
+                if (sink.lead) {
+                    auto leads = model.getLeadsV3();
+                    for (unsigned index=0; index < std::min(leads.size(), 64u); ++index) {
+                        auto lead = leads[index];
+                        auto x = lead.getX(), y = lead.getY(), times = lead.getT(), accels = lead.getA();
+                        NaruLeadPoint path[64];
+                        const unsigned count = std::min({x.size(), y.size(), 64u});
+                        for (unsigned i=0; i<count; ++i) {
+                            path[i] = {x[i], y[i], i<times.size() ? times[i] : NAN, i<accels.size() ? accels[i] : NAN};
+                        }
+                        if (count) sink.lead(ctx, int(index), lead.getProb(), lead.getProbTime(), path, count);
+                    }
+                }
                 auto line = [&](int group, int index, cereal::XYZTData::Reader path) {
                     auto x = path.getX(), y = path.getY(), z = path.getZ();
                     float points[128 * 3];
                     size_t size = 0;
                     for (unsigned i = 0; i < std::min({x.size(), y.size(), z.size(), 128u}); ++i) {
-                        if (!std::isfinite(x[i]) || !std::isfinite(y[i]) || !std::isfinite(z[i])) continue;
+                        // Do not reindex downstream acceleration samples across a bad point.
+                        if (!std::isfinite(x[i]) || !std::isfinite(y[i]) || !std::isfinite(z[i])) break;
                         points[size++] = x[i]; points[size++] = y[i]; points[size++] = z[i];
                     }
                     if (size) sink.line(ctx, t, group, index, points, size);

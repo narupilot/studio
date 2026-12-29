@@ -104,6 +104,9 @@ private struct BenchPanelView: View {
     var clock: RouteClock
     var id: UUID
     @State private var edge: BenchEdge?
+    private var settings:Binding<InferenceSettings> {
+        Binding(get:{model.panels[id]?.inferenceSettings ?? .init()},set:{model.panels[id]?.inferenceSettings=$0})
+    }
     private func resetCamera(fill:Bool) {
         model.panels[id]?.zoom=1;model.panels[id]?.panX=0;model.panels[id]?.panY=0
         model.panels[id]?.pixels=false;model.panels[id]?.fill=fill
@@ -118,7 +121,10 @@ private struct BenchPanelView: View {
                     Image(systemName: panel.kind.icon).foregroundStyle(model.selected == id ? Color.accentColor : .secondary)
                     if panel.kind == .camera {
                         Menu {
-                            Picker("카메라",selection:Binding(get:{panel.source},set:{source in
+                            Toggle("전방 버드아이",isOn:Binding(get:{panel.showsInference},set:{model.birdView($0,in:id)}))
+                            Divider()
+                            Picker("카메라",selection:Binding(get:{panel.showsInference ? "":panel.source},set:{source in
+                                model.birdView(false,in:id)
                                 model.panels[id]?.source=source
                                 model.panels[id]?.zoom=1
                                 model.panels[id]?.panX=0;model.panels[id]?.panY=0
@@ -127,14 +133,16 @@ private struct BenchPanelView: View {
                                     Text(name).tag(name)
                                 }
                             }.pickerStyle(.inline)
+                            if !panel.showsInference {
                             Divider()
                             Button("화면에 맞춤"){resetCamera(fill:false)}
                             Button("화면 채우기"){resetCamera(fill:true)}
                             Button("실제 픽셀"){resetCamera(fill:false);model.panels[id]?.pixels=true}
                             Toggle("주행 상태 표시",isOn:Binding(get:{panel.statusHUD==true},set:{model.panels[id]?.statusHUD=$0}))
-                        } label:{Text(panel.source).fontWeight(.semibold)}
+                            }
+                        } label:{Text(panel.showsInference ? "전방 버드아이":panel.source).fontWeight(.semibold)}
                         .menuStyle(.borderlessButton).fixedSize().help("카메라와 화면 비율")
-                        if clock.drive?.media.unconfirmedCapture.contains(panel.source) == true {
+                        if !panel.showsInference,clock.drive?.media.unconfirmedCapture.contains(panel.source) == true {
                             ViewThatFits(in: .horizontal) {
                                 Label("촬영 시각 미확인", systemImage: "clock.badge.exclamationmark").fixedSize()
                                 Image(systemName: "clock.badge.exclamationmark")
@@ -163,13 +171,15 @@ private struct BenchPanelView: View {
                 .onTapGesture { model.select(id) }
                 Divider()
                 Group {
-                    if panel.kind != .camera && (panel.kind != .map || clock.drive?.readyTimes != true),let message=clock.panelError {
+                    if panel.kind != .camera && (panel.kind != .graph || clock.overview.primary == nil) && (panel.kind != .map || clock.drive?.readyTimes != true),let message=clock.panelError {
                         Text(message).font(.caption).foregroundStyle(.secondary)
-                    } else if panel.kind != .camera && (panel.kind == .map ? clock.drive?.readyTimes == false : clock.drive?.pendingSignals == true) {
+                    } else if panel.kind != .camera && (panel.kind != .graph || clock.overview.primary == nil) && (panel.kind == .map ? clock.drive?.readyTimes == false : clock.drive?.pendingSignals == true) {
                         ProgressView(panel.kind == .map ? "경로 준비 중":"신호 준비 중").controlSize(.small)
                     } else {switch panel.kind {
                     case .camera:
-                        if clock.drive == nil && panel.cameraState != .live {
+                        if panel.showsInference {
+                            PredictionPanel(clock:clock,settings:settings)
+                        } else if clock.drive == nil && panel.cameraState != .live {
                             ContentUnavailableView(panel.cameraState.title, systemImage: panel.cameraState.icon,
                                 description: Text("패널 설정에서 카메라 상태를 변경하세요."))
                         } else if ["Road", "Wide", "Driver","QCamera"].contains(panel.source) {
@@ -178,20 +188,18 @@ private struct BenchPanelView: View {
                             ContentUnavailableView("카메라 연결 오류", systemImage: "video.slash", description: Text("패널 설정에서 카메라를 다시 선택하세요."))
                         }
                     case .graph:
-                        let available = panel.paths.filter { path in
-                            if let drive=clock.drive {return drive.units[path] != nil}
-                            return BenchSignal.all.contains{$0.path==path}
-                        }
-                        if clock.drive?.hasLogs == false {
+                        if clock.drive?.hasLogs == false && clock.overview.primary == nil {
                             Label("주행 로그가 없어 그래프를 표시할 수 없습니다.", systemImage: "waveform.path.ecg")
                                 .font(.callout).foregroundStyle(.secondary).padding(8)
-                        } else if available.isEmpty {
-                            ContentUnavailableView("신호 없음", systemImage: "waveform.path.ecg", description: Text("신호 탐색기에서 신호를 추가하세요."))
                         } else {
-                            SignalPlot(clock: clock, paths: available)
-                                .padding(.horizontal,8).padding(.vertical,5)
+                            SignalPlot(clock: clock, paths: panel.paths, addSignal: { path in
+                                model.addSignal(path, to: id, directory: clock.directory)
+                            }, removeSignal: { path in
+                                model.removeSignal(path, from: id)
+                            })
+                            .padding(.horizontal,8).padding(.vertical,5)
                         }
-                    case .prediction: PredictionPanel(clock:clock)
+                    case .prediction: PredictionPanel(clock:clock,settings:settings)
                     case .can:
                         BenchCANPanel(clock: clock)
                     case .map:
@@ -255,7 +263,7 @@ private struct BenchDrop: DropDelegate {
                     model.dock(id, onto: target, edge: chosen)
                 } else if value.hasPrefix("bench-signal:") {
                     let path = String(value.dropFirst(13))
-                    if BenchSignal.available(clock).contains(where: { $0.path == path }) { model.addSignal(path, to: target) }
+                    if BenchSignal.available(clock).contains(where: { $0.path == path }) { model.addSignal(path, to: target, directory: clock.directory) }
                 }
             }
         }

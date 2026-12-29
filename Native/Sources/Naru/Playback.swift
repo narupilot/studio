@@ -15,7 +15,7 @@ struct RealTrack:View {
                 for p in data {
                     let y=(p.value-low)/max(0.001,high-low)
                     let point=CGPoint(x:axis.x(p.t),y:3+(1-y)*(size.height-6))
-                    if p.startsRun || p.t-prev>max(0.5,(axis.range.upperBound-axis.range.lowerBound)/max(axis.width,1)*2){line.move(to:point)}
+                    if p.startsRun || !prev.isFinite{line.move(to:point)}
                     else {line.addLine(to:point)}
                     prev=p.t
                 }

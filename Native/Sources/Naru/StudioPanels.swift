@@ -116,11 +116,20 @@ struct StudioInspector: View {
                         Text("레이어").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
                         TextField("이름", text: binding(item.id, \.name, item.name))
                         if item.kind == "카메라" {
-                            Picker("스트림",selection:binding(item.id,\.path,item.path)) {
-                                ForEach(["Road","Wide","Driver","QCamera"],id:\.self){Text($0)}
+                            Toggle("전방 버드아이",isOn:option(item,\.birdsEye,false))
+                            if item.projectsRoad {
+                                let view=option(item,\.inference,InferenceSettings.camera)
+                                Picker("전방 거리",selection:view.distance) {
+                                    ForEach(InferenceSettings.ranges,id:\.self) {Text("\($0) m").tag($0)}
+                                }
+                                InferenceInspector(settings:view)
+                            } else {
+                                Picker("스트림",selection:binding(item.id,\.path,item.path)) {
+                                    ForEach(["Road","Wide","Driver","QCamera"],id:\.self){Text($0)}
+                                }
+                                Toggle("화면 채우기",isOn:option(item,\.fillCamera,false))
+                                Slider(value:option(item,\.cropZoom,1),in:1...4){Text("크롭")}
                             }
-                            Toggle("화면 채우기",isOn:option(item,\.fillCamera,false))
-                            Slider(value:option(item,\.cropZoom,1),in:1...4){Text("크롭")}
                         } else if item.kind != "텍스트" && item.kind != "도형" {
                             SignalChooser(title:"신호",directory:clock.directory,selection:binding(item.id,\.path,item.path))
                         }

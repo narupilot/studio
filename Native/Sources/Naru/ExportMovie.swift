@@ -102,7 +102,7 @@ enum StudioMovieExporter {
         writer.startSession(atSourceTime: .zero)
         let count = frameCount(for: settings.range, fps: settings.fps)
         let plan = scene.drive.map { RoutePlan($0.plan.files,dbc:$0.plan.dbcURL) }
-        let demand=StreamDemand(paths:StudioScene.channels(scene.items),browse:false,positions:false,
+        let demand=StreamDemand(paths:StudioScene.channels(scene.items),model:StudioScene.needsModels(scene.items),browse:false,positions:false,
                                 traceSeconds:StudioScene.traceLength(scene.items))
         if let plan, let end=try await plan.extent(), settings.range.upperBound>end+0.001 {
             throw DriveFailure("출력 범위가 확인된 주행 길이를 초과합니다. 종료 시각을 확인하세요.")
