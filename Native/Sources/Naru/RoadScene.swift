@@ -1,6 +1,5 @@
 import Foundation
 import CoreGraphics
-import CoreText
 
 /// A decoded exposure, its model and its overlays are committed together.
 /// This value contains no leases on the decoders or the complete log window.
@@ -152,7 +151,7 @@ private struct RoadOverlay {
         for m in stride(from:step,through:Int(plane.distance),by:step) {
             let p=plane.point(forward:Double(m),right:0)
             ctx.move(to:CGPoint(x:0,y:p.y));ctx.addLine(to:CGPoint(x:plane.size.width,y:p.y));ctx.strokePath()
-            labels.draw("\(m) m",point:p,color:Self.white,small:true,grid:true)
+            labels.grid("\(m) m",at:p.y,color:Self.white)
         }
         ctx.restoreGState()
     }
@@ -181,7 +180,8 @@ private struct RoadOverlay {
         }
     }
 
-    private mutating func predictions(_ leads:[LeadPrediction],brush:RoadBrush,displayed:Set<Int>) {
+    private func predictions(_ leads:[LeadPrediction],brush:RoadBrush,displayed:Set<Int>) -> [(String,CGRect)] {
+        var captions=[(String,CGRect)]()
         for lead in leads where !displayed.contains(lead.slot) {
             let points=lead.vertices
             guard let v=points.first else {continue}
@@ -189,10 +189,11 @@ private struct RoadOverlay {
             brush.ribbon(points,limit:100,longitudinal:true,visibility:Double(lead.probability),vehicle:true)
             if area.contains(p) && layers.contains(.labels) {
                 let offset=String(format:"%g",lead.offset)
-                labels.draw("M\(lead.slot+1) +\(offset)s "+String(format:"%.0f%%",lead.probability*100),
-                      point:p,color:Self.lilac,small:true,left:lead.slot%2==1)
+                let label="M\(lead.slot+1) +\(offset)s "+String(format:"%.0f%%",lead.probability*100)
+                captions.append((label,CGRect(x:p.x-3,y:p.y-3,width:6,height:6)))
             }
         }
+        return captions
     }
 
     mutating func draw(_ frame:InferenceFrame,retain:Bool) {
@@ -216,6 +217,10 @@ private struct RoadOverlay {
             }
             stroke(points,color:CGColor(gray:0.95,alpha:0.86),width:1.1)
         }
+        // Ribbons belong behind all readouts. Keep optional model
+        // hypotheses from displacing the measured vehicles' captions.
+        let forecasts=layers.contains(.predictions)
+            ? predictions(frame.model?.leads ?? [],brush:brush,displayed:displayed) : []
         let visible=vehicles.map{($0,VehicleGlyph($0.target,plane:plane,
             course:layers.contains(.movement) ? $0.course:nil,acceleration:$0.acceleration))}
             .filter{area.contains($0.1.point)}
@@ -223,74 +228,13 @@ private struct RoadOverlay {
         for (vehicle,glyph) in visible {
             let rows=vehicle.caption(layers)
             if !rows.isEmpty {
-                labels.draw(glyph.badge+" "+rows.joined(separator:"\n"),point:glyph.point,color:glyph.color,
-                      small:vehicle.candidate,left:glyph.point.x<area.midX,inset:max(glyph.point.x-glyph.footprint.minX,glyph.footprint.maxX-glyph.point.x)+4)
+                labels.add(glyph.badge+" "+rows.joined(separator:"\n"),above:glyph.footprint,
+                            color:glyph.color,small:vehicle.candidate)
             }
         }
-        if layers.contains(.predictions) {predictions(frame.model?.leads ?? [],brush:brush,displayed:displayed)}
+        labels.paint()
+        for (text,mark) in forecasts {labels.add(text,above:mark,color:Self.lilac,small:true)}
+        labels.paint()
         for (_,glyph) in visible.reversed() {glyph.draw(ctx)}
-    }
-}
-
-/// Collision-aware text used in both the bird's-eye plane and the sensor view.
-struct RoadLabels {
-    let ctx: CGContext
-    let area: CGRect
-    private static let shadow=CGColor(gray:0,alpha:0.77)
-    private static let font=CTFontCreateWithName("Menlo-Bold" as CFString,11,nil)
-    private static let small=CTFontCreateWithName("Menlo" as CFString,9.5,nil)
-    var occupied=[CGRect]()
-    mutating func draw(_ text:String, point:CGPoint, color:CGColor, small:Bool=false,
-                                grid:Bool=false, left:Bool=false, inset:Double=12, below:Bool=false) {
-        let attrs:[NSAttributedString.Key:Any]=[
-            .init(kCTFontAttributeName as String):small ? Self.small : Self.font,
-            .init(kCTForegroundColorAttributeName as String):color]
-        let lines=text.split(separator:"\n").map {
-            CTLineCreateWithAttributedString(NSAttributedString(string:String($0),attributes:attrs))
-        }
-        guard let widest=lines.map({CTLineGetTypographicBounds($0,nil,nil,nil)}).max() else {return}
-        let pitch=small ? 12.0:14.0
-        let w=ceil(widest)+9, h=(small ? 15.0:18.0)+Double(lines.count-1)*pitch
-        let room=area.insetBy(dx:2,dy:2)
-        guard room.width>=w,room.height>=h else {return}
-        let lhs=point.x-w-inset, rhs=point.x+inset
-        var options=grid ? [4.0] : left ? [lhs,rhs] : [rhs,lhs]
-        if below {options.insert(point.x-w/2,at:0)}
-        let offsets=below ? [h/2+7,1.5*h+10,2.5*h+13,3.5*h+16,-h-2] : [0.0,-h-2,h+2,-2*h-4,2*h+4]
-        for offset in offsets {
-            if grid && offset != 0 {break}
-            for x in options {
-                let y=max(room.minY,min(room.maxY-h,point.y-h/2+offset))
-                let r=CGRect(x:x,y:y,width:w,height:h)
-                guard room.contains(r),!occupied.contains(where:{$0.intersects(r)}) else {continue}
-                if abs(offset)>0 {
-                    let end=below ? CGPoint(x:min(r.maxX-4,max(r.minX+4,point.x)),y:offset>0 ? r.minY:r.maxY)
-                        : CGPoint(x:x<point.x ? r.maxX:r.minX,y:r.midY)
-                    ctx.saveGState()
-                    if below {
-                        // Do not strike through an earlier vehicle's numbers.
-                        for box in occupied where !box.contains(point) {
-                            ctx.addRect(area);ctx.addRect(box);ctx.clip(using:.evenOdd)
-                        }
-                        ctx.move(to:point);ctx.addLine(to:end)
-                        ctx.setLineWidth(2);ctx.setStrokeColor(CGColor(gray:0,alpha:0.5));ctx.strokePath()
-                    }
-                    ctx.move(to:point);ctx.addLine(to:end)
-                    ctx.setLineWidth(1);ctx.setStrokeColor(color);ctx.strokePath()
-                    ctx.restoreGState()
-                }
-                ctx.setFillColor(Self.shadow)
-                ctx.addPath(CGPath(roundedRect:r,cornerWidth:3,cornerHeight:3,transform:nil)); ctx.fillPath()
-                ctx.saveGState()
-                ctx.translateBy(x:r.minX+4.5,y:r.minY+(small ? 10.5:13))
-                ctx.scaleBy(x:1,y:-1);ctx.textMatrix = .identity
-                for (index,line) in lines.enumerated() {
-                    ctx.textPosition=CGPoint(x:0,y:-Double(index)*pitch)
-                    CTLineDraw(line,ctx)
-                }
-                ctx.restoreGState()
-                occupied.append(r.insetBy(dx:-1,dy:-1)); return
-            }
-        }
     }
 }

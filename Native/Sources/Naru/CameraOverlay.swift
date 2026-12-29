@@ -127,6 +127,28 @@ struct SensorProjection {
         return polygon(vertices.map{edge($0,-halfWidth)} + vertices.reversed().map{edge($0,halfWidth)})
     }
 
+    struct VehicleMark {
+        let center:CGPoint
+        let half:CGFloat
+        let clearance:CGRect
+    }
+
+    /// A radar contact is at road level. Reserve visual space above it
+    /// using the same calibrated ray as the road, including slope and roll.
+    /// 1.9 m is a typography margin only. It is never drawn as a box,
+    /// stored as a measurement or used in the tracking/forecast model.
+    func vehicleMark(at ground:SIMD3<Double>, scale:Double) -> VehicleMark? {
+        guard scale.isFinite,scale>0,ground.x>0,let p=lens.pixel(ground),
+              CGRect(origin:.zero,size:lens.sensorSize).contains(p) else {return nil}
+        let center=CGPoint(x:p.x/scale,y:p.y/scale+5)
+        let half=max(6,min(40,0.76*lens.focal/ground.x/scale))
+        let top=lens.pixel(ground-SIMD3(0,0,1.9))
+        let y=max(0,min(center.y-16,(top?.y ?? 0)/scale))
+        let radius=half+max(2,half/4)
+        let space=CGRect(x:center.x-radius,y:y,width:2*radius,height:center.y+5-y)
+        return VehicleMark(center:center,half:half,clearance:space)
+    }
+
     /// A lead bar follows the road's slope and curvature, not the image rows.
     /// Start/end distances are converted to pixels before limiting bar depth.
     func bar(at vertex: RoadVertex, edges: (Double,Double), path: [RoadVertex]) -> [CGPoint] {
@@ -251,25 +273,24 @@ private struct CameraPainter {
                  CGColor(gray:1,alpha:0.6+0.4*frame.lighting.visibility))
         }
 
-        // Optional observations sit below the contact point. Without a
-        // measured extent don't invent a bounding box around the vehicle.
+        // The contact stays on the road. Its optional readout sits above
+        // the reserved vehicle space and never changes the measured point.
         if !layers.isDisjoint(with:[.primary,.secondary,.traffic]) {
             let scale=bounds.height/540
             ctx.saveGState()
             ctx.scaleBy(x:scale,y:scale)
             let area=CGRect(x:0,y:0,width:bounds.width/scale,height:540)
             var labels=RoadLabels(ctx:ctx,area:area)
-            var marks=[(VehiclePath,CGPoint,Double)]()
+            var marks=[(VehiclePath,SensorProjection.VehicleMark)]()
             for vehicle in frame.vehicles(layers) {
                 let target=vehicle.target
                 guard let road=RoadVertex.interpolate(path,at:target.forward),
-                      let p=lens.pixel(SIMD3(target.forward,target.right,road.z)),bounds.contains(p) else {continue}
-                let center=CGPoint(x:p.x/scale,y:p.y/scale+5)
-                let half=max(6,min(40,0.76*lens.focal/target.forward/scale))
-                marks.append((vehicle,center,half))
-                labels.occupied.append(CGRect(x:center.x-half-1,y:center.y-4,width:2*half+2,height:10))
+                      let mark=projection.vehicleMark(at:SIMD3(target.forward,target.right,road.z),scale:scale) else {continue}
+                marks.append((vehicle,mark))
+                labels.occupied.append(mark.clearance)
             }
-            for (vehicle,center,half) in marks {
+            for (vehicle,mark) in marks {
+                let center=mark.center,half=mark.half
                 let role=vehicle.target.slot
                 let badge=role==1 ? "P":role==2 ? "2":"R?"
                 let color=CGColor(gray:role==1 ? 1:role==2 ? 0.92:0.85,alpha:1)
@@ -287,9 +308,9 @@ private struct CameraPainter {
                 painted=true
                 let rows=vehicle.caption(layers)
                 let caption=rows.isEmpty ? badge : badge+" "+rows.joined(separator:"\n")
-                labels.draw(caption,point:center,color:color,small:vehicle.candidate,
-                            left:center.x<area.midX,inset:half+4,below:true)
+                labels.add(caption,above:mark.clearance,color:color,small:vehicle.candidate)
             }
+            labels.paint()
             ctx.restoreGState()
         }
         guard painted else {return nil}

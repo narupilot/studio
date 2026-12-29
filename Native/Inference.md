@@ -37,7 +37,13 @@
 | M1, M2 등 | 선택 사항. 시점별 모델 가설과 확률이다. 여러 가설이 한 차량일 수 있다. |
 | 흰색 가로 막대 | Mici의 계획상 선행 위치 또는 정차 예정 위치. e2e 계획은 모델 후보를 고르므로 레이더 기반 아이콘 위치와 다를 수 있다. 예정선은 모델 속도가 1m/s 아래로 떨어지는 위치를 보간하고, 지속 여부와 선행차 뒤 정지 여부를 검사한다. |
 
-차량은 외곽선 없이 차체와 유리창에만 다른 명도를 쓴다. 첫 줄은 구분 기호와 거리, 둘째 줄은 자차 대비 가속도다. 한 항목을 끄거나 가속도가 없으면 빈 줄을 남기지 않는다. 자차가 더 강하게 감속할 때는 앞차도 감속 중이면서 Δa가 양수일 수 있다. 숫자, 차량 아이콘, 이동 추정, 모델 가설과 전방 평면 투영은 주행 기록 분석을 위한 확장이다. 모델 재실행, 스티어링 또는 기기 제어는 하지 않는다.
+차량은 외곽선 없이 차체와 유리창에만 다른 명도를 쓴다. 카메라·버드아이·도식 모두 차량 위 첫 줄은 구분 기호와 거리, 둘째 줄은 자차 대비 가속도다. 한 항목을 끄거나 가속도가 없으면 빈 줄을 남기지 않는다. 자차가 더 강하게 감속할 때는 앞차도 감속 중이면서 Δa가 양수일 수 있다. 숫자, 차량 아이콘, 이동 추정, 모델 가설과 전방 평면 투영은 주행 기록 분석을 위한 확장이다. 모델 재실행, 스티어링 또는 기기 제어는 하지 않는다.
+
+### 차량별 수치 배치
+
+- 카메라의 지면 표식은 레이더에 대응하는 위치에 유지한다. 차 위에는 같은 렌즈·장착 보정과 노면 높이로 1.9m에 해당하는 글자 여백을 투영한다. 이 값은 레이아웃에만 쓰며, 측정값이나 차종·차체 높이로 사용하지 않는다. 대형 차량은 지붕과 수치가 겹칠 수 있다.
+- 주행 추론에서는 회전한 차체와 방향 화살표가 차지하는 영역 위에 표시한다. 차량이 밀집하면 좌우 순서대로 글자를 펼쳐 지시선으로 연결한다. 가로 공간이 부족하면 윗줄을 추가로 사용한다. 맨 위가 잘리는 경우 상단의 가까운 빈자리를 사용하고, 화면 안에서 다른 차나 수치와 겹치지 않는 자리가 전혀 없으면 해당 글자를 생략한다.
+- 이전 프레임 배치에 의존하지 않는다. 같은 시각·구성·크기의 Studio 미리보기와 내보내기, 일시정지와 임의 탐색에 동일한 규칙을 사용한다.
 
 ### 레이더 진행 방향의 근거
 
@@ -75,12 +81,18 @@ swift test
 NARU_INFERENCE_REVIEW=1 NARU_CHECK_CONTROLS=1 NARU_HIDE=1 NARU_ACTIVE=1 \
   NARU_WIDTH=1280 NARU_HEIGHT=778 NARU_WINDOW_CAPTURES="$(mktemp -d)" \
   .build/debug/Naru --measure-open
+# 1472번 프레임의 카메라 및 버드아이에서 차량 수치 동시 확인
+NARU_OVERLAY_REVIEW=1 NARU_HIDE=1 NARU_ACTIVE=1 \
+  NARU_WIDTH=1280 NARU_HEIGHT=778 NARU_WINDOW_CAPTURES="$(mktemp -d)" \
+  .build/debug/Naru --measure-open
+# 체크박스·보정·렌즈 전환을 포함하는 전체 조작 검사
 NARU_OVERLAY_REVIEW=1 NARU_CHECK_CONTROLS=1 NARU_HIDE=1 NARU_ACTIVE=1 \
   NARU_WIDTH=1280 NARU_HEIGHT=778 NARU_WINDOW_CAPTURES="$(mktemp -d)" \
   .build/debug/Naru --measure-open
 out="$(mktemp -d)"
 NARU_MICI_MOVIE="$out/road.mp4" swift test --filter exportedPixelsAndPresentationTimes
 NARU_MICI_WIDE=1 NARU_MICI_MOVIE="$out/wide.mp4" swift test --filter exportedPixelsAndPresentationTimes
+NARU_MICI_COMPARE=1 NARU_MICI_MOVIE="$out/together.mp4" swift test --filter exportedPixelsAndPresentationTimes
 ```
 
 첫 세 구간에서 독립적으로 대조한 3,600쌍의 촬영 시작 시각 차이는 최대 0.0454ms였다. 렌즈 간 공간 정합 오차는 별도로 측정하지 않았다. 74.45798초의 전방 프레임 1472에서 주 선행차는 23.36m, 추가 선행차는 31.13m였다. 모델 시각은 429608888916235ns이고 두 영상의 촬영 차이는 13,853ns였다. 87.957974초 감속과 23.808072초 가속의 실제 화면을 확인했다. 공개 주행에서 관측되지 않은 고토크 색 전환은 합성 입력의 회귀 검사로 확인했다.

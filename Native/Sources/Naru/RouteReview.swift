@@ -305,7 +305,30 @@ import SwiftUI
             s.side[.bench] = .detailOnly; s.inspectors[.bench]=false
             window.appearance=NSAppearance(named:.darkAqua)
             if LoadMetrics.checkOverlay {
-                guard actions else {throw DriveFailure("카메라 표시 항목 검사 모드가 필요합니다.")}
+                func showPair() async throws -> UUID {
+                    clock.seek(74.45798)
+                    s.bench.preset(6)
+                    guard let paired=s.bench.root.ids.first else {throw DriveFailure("동시 비교 패널 없음")}
+                    s.bench.panels[paired]?.overlays=CameraOverlay(enabled:true,layers:Set(CameraOverlay.choices))
+                    if let plane=s.bench.root.ids.last {s.bench.panels[plane]?.inferenceSettings.distance=60}
+                    try await wait("주행 추론 동시 표시") {
+                        guard let stamp=LoadMetrics.submittedInk["Road"],stamp.visible,stamp.frame.frameID==1472,
+                              stamp.frame==LoadMetrics.last["Road"],settled(clock.time,["Road"]) else {return false}
+                        return surface(window.contentView)?.displayed?.frameID==1472
+                    }
+                    guard let drive=clock.drive,let settings=s.bench.panels[paired]?.activeOverlay else {
+                        throw DriveFailure("텔레메트리 카메라 없음")
+                    }
+                    try await LoadMetrics.checkPausedFrame(drive,key:"Road",time:clock.time,
+                                                           overlay:settings,mount:clock.mount.adjustment)
+                    try await capture("paired")
+                    return paired
+                }
+                if !actions {
+                    _=try await showPair()
+                    print("Vehicle caption pair review PASS")
+                    return
+                }
                 s.bench.preset(0)
                 guard let id=s.bench.root.ids.first else {throw DriveFailure("카메라 패널 없음")}
                 func check(_ name:String, _ source:String="Road", visible:Bool=true) async throws {
@@ -366,14 +389,7 @@ import SwiftUI
                 guard LoadMetrics.submittedInk["Road"]?.note?.contains("보정값")==true else {
                     throw DriveFailure("장착 보정 상태 누락")
                 }
-                clock.seek(74.45798)
-                s.bench.preset(6)
-                guard let paired=s.bench.root.ids.first else {throw DriveFailure("동시 비교 패널 없음")}
-                s.bench.panels[paired]?.overlays.enabled=true
-                try await wait("주행 추론 동시 표시") {
-                    surface(window.contentView)?.displayed?.frameID==1472 && LoadMetrics.submittedInk["Road"]?.visible==true
-                }
-                try await capture("paired")
+                let paired=try await showPair()
                 let previous=surface(window.contentView)?.rendered ?? 0
                 clock.mount.set(MountAdjustment(pitch:0.6,right:0.18))
                 try await wait("주행 추론 동시 보정"){(surface(window.contentView)?.rendered ?? 0)>previous}

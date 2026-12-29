@@ -71,6 +71,7 @@ struct CameraCompositionTests {
         let destination=env["NARU_MICI_MOVIE"]
         let demo=destination != nil
         let wide=env["NARU_MICI_WIDE"]=="1"
+        let compare=env["NARU_MICI_COMPARE"]=="1"
         let source=wide ? "Wide":"Road"
         let folder=FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at:folder,withIntermediateDirectories:true)
@@ -82,12 +83,24 @@ struct CameraCompositionTests {
         let plan=RoutePlan(try RoadProjectionTests.replayFiles())
         let drive=try await plan.snapshot(at:start,demand:.init(model:true),neighbors:true)
         var overlay=CameraOverlay(enabled:true)
-        if wide || !demo {
+        if wide || compare || !demo || env["NARU_MICI_TELEMETRY"]=="1" {
             overlay.layers.formUnion([.primary,.secondary,.traffic,.labels,.relativeAcceleration])
         }
         let editor=StudioItem(name:"Mici "+source,path:source,kind:"카메라",width:1920,height:1080,
                               fillCamera:false,cameraOverlay:overlay)
-        let doc=StudioDocument(items:[editor])
+        let doc:StudioDocument
+        if compare {
+            var road=editor
+            road.name="Mici Road";road.path="Road"
+            road.width=960;road.height=540;road.x=480;road.y=270
+            var wide=road
+            wide.id=UUID();wide.name="Mici Wide";wide.path="Wide";wide.y=810
+            let plane=StudioItem(name:"주행 추론",path:"Road",kind:"카메라",x:1440,y:540,width:960,height:1080,
+                                 birdsEye:true,inference:.init(source:.blend,distance:60))
+            doc=StudioDocument(items:[road,wide,plane])
+        } else {
+            doc=StudioDocument(items:[editor])
+        }
         let encoder=JSONEncoder()
         encoder.outputFormatting=[.prettyPrinted,.sortedKeys]
         let template=try encoder.encode(doc)
@@ -95,9 +108,15 @@ struct CameraCompositionTests {
         #expect(doc==roundtrip)
         let mount=demo ? MountAdjustment.zero : MountAdjustment(roll:0.24,pitch:0.65,right:0.19)
         let scene=StudioScene(items:roundtrip.items,drive:drive,duration:drive.duration,mount:mount)
-        var plain=editor
-        plain.cameraOverlay=nil
-        let bare=StudioScene(items:[plain],drive:drive,duration:drive.duration,mount:mount)
+        var plain=roundtrip.items
+        for i in plain.indices {
+            if compare {
+                // Isolate telemetry from the other graphics in each view.
+                plain[i].cameraOverlay?.layers.subtract([.labels,.relativeAcceleration])
+                plain[i].inference?.layers.subtract([.labels,.relativeAcceleration])
+            } else {plain[i].cameraOverlay=nil}
+        }
+        let bare=StudioScene(items:plain,drive:drive,duration:drive.duration,mount:mount)
         let settings=StudioMovieSettings(url:url,range:start...(start+Double(frames)/20.0),fps:20,height:height)
         try await StudioMovieExporter.write(scene:scene,settings:settings){_ in}
         let movie=try DriveMedia(files:[SourceFile(url:url,segment:0,name:url.lastPathComponent)],frames:[])
@@ -114,17 +133,26 @@ struct CameraCompositionTests {
             let raw=try pixels(await bare.image(at:start+second,size:size))
             let actual=try pixels(decoded)
             var error=0, signal=0, count=0
+            var panels=[0,0,0]
             for i in stride(from:0,to:raw.count,by:12) {
                 var energy=0
                 for j in i..<(i+3) {energy+=abs(Int(expected[j])-Int(raw[j]))}
                 if energy<60 {continue}
                 count+=1
+                if compare {
+                    let x=(i/4)%settings.width,y=(i/4)/settings.width
+                    panels[x>=settings.width/2 ? 2:(y>=height/2 ? 1:0)]+=1
+                }
                 signal+=energy
                 for j in i..<(i+3) {error+=abs(Int(expected[j])-Int(actual[j]))}
             }
             let relative=Double(error)/Double(max(1,signal))
             print("MICI EXPORT",source,"frame",index,"of",frames,"checked",count,"MAE",Double(error)/Double(max(1,3*count)),"relative",relative)
             #expect(count>75 && relative<0.65)
+            if compare {
+                print("CAPTION REGIONS",index,panels)
+                #expect(panels.allSatisfy{$0>75})
+            }
         }
         if demo {try template.write(to:url.deletingPathExtension().appendingPathExtension("json"),options:.withoutOverwriting)}
     }
