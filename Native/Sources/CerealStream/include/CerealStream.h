@@ -32,6 +32,7 @@ typedef struct {
     void (*model)(void *, int64_t, int64_t, int64_t);
     void (*profile)(void *, int, const float *, size_t);
     void (*motion)(void *, int64_t, float, float, int);
+    void (*spin)(void *, int64_t, float, float, float);
     void (*torque)(void *, int64_t, float);
     void (*status)(void *, int64_t, int, int);
     void (*planning)(void *, int64_t, int);

@@ -35,7 +35,7 @@ private struct ReviewControlAnchor: NSViewRepresentable {
             guard let root = window.contentView, let anchor = find(root), anchor.window === window else { continue }
             let visible = anchor.visibleRect.intersection(anchor.bounds)
             guard !visible.isNull, !visible.isEmpty else { continue }
-            let x = id == "inference.primary" ? visible.minX+min(8,visible.width/2) : visible.midX
+            let x = id.hasPrefix("inference.") ? visible.minX+min(8,visible.width/2) : visible.midX
             let point = anchor.convert(NSPoint(x:x, y:visible.midY), to:nil)
             guard root.bounds.contains(root.convert(point,from:nil)) else { continue }
             if let input {

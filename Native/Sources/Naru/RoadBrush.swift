@@ -106,19 +106,27 @@ struct RoadBrush {
     }
 }
 
-/// Monochrome plan symbols. The centre is the measurement; body size
-/// and direction are diagram conventions, not additional observations.
+/// The symbol is centred at the measurement. Only rotate it when a path
+/// or a compensated track provides a direction of travel. The shape, size
+/// and grey tones never encode a vehicle class or change with acceleration.
 struct VehicleGlyph {
     let point:CGPoint
     let width:Double
     let role:Int
+    let course:Double?
+    let acceleration:Double?
     var color:CGColor { CGColor(gray:role==1 ? 1 : role==2 ? 0.92:0.84,alpha:1) }
     var footprint:CGRect {
-        CGRect(x:point.x-width*0.59,y:point.y-width*1.04,width:width*1.18,height:width*2.08)
+        let tip=course==nil ? 1.04:1.52
+        return CGRect(x:-width*0.54,y:-width*tip,width:width*1.08,height:width*(tip+0.96))
+            .applying(CGAffineTransform(rotationAngle:course ?? 0))
+            .offsetBy(dx:point.x,dy:point.y)
     }
     var badge:String {role==1 ? "P" : role==2 ? "2" : "R?"}
 
-    init(_ target:RadarTarget,plane:RoadPlane) {
+    init(_ target:RadarTarget,plane:RoadPlane,course:Double?=nil,acceleration:Double?=nil) {
+        self.course=course.flatMap{$0.isFinite ? $0:nil}
+        self.acceleration=acceleration.flatMap{$0.isFinite ? $0:nil}
         point=plane.point(forward:target.forward,right:target.right)
         width=max(target.slot==0 ? 10:13,min(56,1.8*plane.scale))
         role=target.slot
@@ -163,7 +171,19 @@ struct VehicleGlyph {
         ctx.saveGState()
         defer {ctx.restoreGState()}
         ctx.translateBy(x:point.x,y:point.y)
+        if let course {ctx.rotate(by:course)}
         ctx.scaleBy(x:width/20,y:width/20)
+        if course != nil {
+            // A separate course cue leaves the body and glass entirely neutral.
+            // Hue follows the same longitudinal acceleration rule as the path.
+            let tint=acceleration.map{RoadTint.acceleration($0,fraction:0).rgb} ?? SIMD3(repeating:230)
+            ctx.setFillColor(RoadTint(rgb:tint,alpha:245).color)
+            ctx.move(to:CGPoint(x:0,y:-29))
+            ctx.addLine(to:CGPoint(x:8,y:-20.5))
+            ctx.addLine(to:CGPoint(x:0,y:-23.5))
+            ctx.addLine(to:CGPoint(x:-8,y:-20.5))
+            ctx.closePath();ctx.fillPath()
+        }
         let gray:CGFloat=role==1 ? 0.86 : role==2 ? 0.68:0.51
         ctx.setFillColor(CGColor(gray:gray,alpha:1))
         ctx.addPath(Self.silhouette);ctx.fillPath()

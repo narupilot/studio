@@ -53,6 +53,25 @@ struct InferenceSceneTests {
                 try RoadScene(drive:source,time:time,settings:.init(source:mode,distance:40,layers:layers),
                               size:.init(width:600,height:500),scale:1).draw()
             }
+            let camera=try #require(all.media.nearestStamp("Road",at:t))
+            let scene=all.inference(at:t,camera:camera)
+            #expect(scene.radar?.ns==429608896627435)
+            #expect(scene.tracks?.ns==429608829695031)
+            let vehicles=scene.vehicles(InferenceSettings().layers)
+            #expect(vehicles.map(\.target.track)==[5286,4952,4773,5906])
+            #expect(vehicles.allSatisfy{$0.course != nil && !$0.path.isEmpty})
+            let primary=try #require(vehicles.first)
+            #expect(try #require(primary.course)<0)
+            #expect(try #require(primary.acceleration)>1)
+            #expect(primary.caption([.labels,.relativeAcceleration])==["23.4 m","Δa +2.2 m/s²"])
+            let second=try #require(vehicles.first{$0.target.slot==2})
+            #expect(try #require(second.course)>0)
+            #expect(try #require(second.acceleration)<0)
+            #expect(try #require(second.relativeAcceleration)>0)
+            let crossing=all.inference(at:71.46,camera:all.media.nearestStamp("Road",at:71.46))
+            let lateral=try #require(crossing.vehicles([.traffic]).first{$0.target.track==5286})
+            #expect(try #require(lateral.course)<(-0.02))
+            #expect(try #require(lateral.path.last).y<lateral.target.right)
             let blank=try paint(all,t,[],.diagram)
             let base=try #require(blank.image.dataProvider?.data) as Data
             // Inspect actual measurements, rather than requiring a visible
@@ -70,6 +89,7 @@ struct InferenceSceneTests {
             try check(.lanes,at:87.957974)
             try check(.leadBars,at:87.957974,with:[.primary])
             try check(.forecasts,at:73.957994,with:[.primary])
+            try check(.movement,at:t,with:[.primary])
             try check(.projections,at:t,with:[.primary])
             try check(.relativeAcceleration,at:t,with:[.primary])
             try check(.labels,at:t,with:[.primary])

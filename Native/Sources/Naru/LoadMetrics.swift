@@ -51,6 +51,12 @@ import QuartzCore
         }
         return result
     }
+    private static var queued = [String:(FrameStamp,CVPixelBuffer)]()
+    private static let checkScrub=ProcessInfo.processInfo.environment["NARU_SCRUB"]=="1"
+    static func verifyRequest(_ source:String,stamp:FrameStamp,buffer:CMSampleBuffer) {
+        guard checkScrub, let pixel=buffer.imageBuffer else {return}
+        queued[source]=(stamp,pixel)
+    }
     static func checkPausedFrame(_ drive: DriveData, key: String, time: Double) async throws {
         guard let renderer = renderers.object(forKey: key as NSString),
               let stamp = drive.media.nearestStamp(key, at: time) else { throw DriveFailure("표시 프레임 없음") }
@@ -61,15 +67,30 @@ import QuartzCore
                   let data = pixels(buffer) else { throw DriveFailure("원본 프레임 대조 실패") }
             return data
         }.value
-        let stop = CACurrentMediaTime() + 1
+        guard let submitted=queued[key],submitted.0==stamp,pixels(submitted.1)==original else {
+            throw DriveFailure("마지막으로 제출한 프레임과 원본이 다릅니다.")
+        }
+        // macOS can suspend presentation when the Space isn't visible. Never
+        // count an enqueued frame or a previous, covered still as a visible pass.
+        let stop = CACurrentMediaTime() + 15
+        var visibleSince:Double?
         repeat {
-            if let pixel = renderer.displayedPixelBuffer(), pixels(pixel) == original {
-                print("Renderer pixels PASS", key, stamp.segment, stamp.ordinal)
-                return
-            }
+            if target?.occlusionState.contains(.visible) == true {
+                if let pixel = renderer.displayedPixelBuffer(), pixels(pixel) == original {
+                    print("Renderer pixels PASS", key, stamp.segment, stamp.ordinal)
+                    fflush(stdout)
+                    return
+                }
+                if let visibleSince {
+                    if CACurrentMediaTime()-visibleSince>1 {
+                        throw DriveFailure("마지막으로 탐색한 시각과 화면의 프레임이 다릅니다.")
+                    }
+                } else { visibleSince=CACurrentMediaTime() }
+            } else { visibleSince=nil }
             try await Task.sleep(for: .milliseconds(20))
         } while CACurrentMediaTime() < stop
-        throw DriveFailure("마지막으로 탐색한 시각과 화면의 프레임이 다릅니다.")
+        throw DriveFailure("검사 창이 가려져 마지막 프레임을 확인할 수 없습니다.")
+
     }
     static func systemReport(_ key:String) async {
         guard let renderer=renderers.object(forKey:key as NSString) else{return}

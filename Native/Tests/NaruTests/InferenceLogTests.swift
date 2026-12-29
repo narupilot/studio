@@ -44,7 +44,8 @@ struct InferenceLogTests {
         let first=try #require(frame.vehicles([.primary]).first)
         #expect(first.relativeAcceleration == -1.25)
         #expect(first.estimated)
-        #expect(try abs(#require(first.path.last).x-46.52)<0.001)
+        // No motion history here. Do not invent a straight course.
+        #expect(first.course==nil && first.path.isEmpty)
         #expect(drive.inference(at:0.099).ego == nil)
     }
 
@@ -78,6 +79,7 @@ struct InferenceLogTests {
         let (slice, _) = try read(model: false)
         #expect(slice.models.isEmpty)
         #expect(slice.perception.motion.isEmpty && slice.perception.steering.isEmpty)
+        #expect(slice.perception.rotation.isEmpty)
         #expect(slice.perception.status.isEmpty && slice.info["longitudinal"] == nil)
         #expect(slice.perception.selected.isEmpty && slice.perception.returns.isEmpty)
         #expect(slice.perception.calibration.isEmpty)

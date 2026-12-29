@@ -326,16 +326,34 @@ import SwiftUI
             s.bench.panels[model]?.inferenceSettings.source = .blend
             clock.seek(74.45798)
             try await wait("선행차 비교"){surface(window.contentView)?.displayed?.frameID==1472}
-            s.inspectors[.bench]=true
-            s.bench.panels[model]?.inferenceSettings.layers.insert(.projections)
             s.bench.panels[model]?.inferenceSettings.source = .diagram
+            s.bench.panels[model]?.inferenceSettings.distance=60
             try await wait("도식"){surface(window.contentView)?.displayed?.source == .diagram}
+            try await capture("vehicle-motion")
+            clock.seek(71.46)
+            try await wait("측방 이동") {
+                guard let expected=clock.drive?.media.nearestStamp("Road",at:clock.time) else {return false}
+                return surface(window.contentView)?.displayed?.frameID==expected.frameID
+            }
+            try await capture("crossing")
+            clock.seek(74.45798)
+            s.bench.panels[model]?.inferenceSettings.distance=40
+            try await wait("선행차 표시"){surface(window.contentView)?.displayed?.frameID==1472}
+            s.inspectors[.bench]=true
             try await capture("layers")
             if actions {
                 try await press("inference.primary")
                 try await wait("주 선행차 숨김"){s.bench.panels[model]?.inferenceSettings.layers.contains(.primary)==false}
                 try await press("inference.primary")
                 try await wait("주 선행차 다시 표시"){s.bench.panels[model]?.inferenceSettings.layers.contains(.primary)==true}
+                for layer in [InferenceLayer.movement,.relativeAcceleration,.projections] {
+                    let key="inference."+layer.rawValue
+                    try await press(key)
+                    try await wait("차량 표시 해제"){s.bench.panels[model]?.inferenceSettings.layers.contains(layer)==false}
+                    if layer == .relativeAcceleration {try await capture("distance-only")}
+                    try await press(key)
+                    try await wait("차량 표시 복원"){s.bench.panels[model]?.inferenceSettings.layers.contains(layer)==true}
+                }
             }
             s.inspectors[.bench]=false
             s.bench.panels[model]?.inferenceSettings = .init(source:.blend,distance:30)
@@ -452,7 +470,8 @@ import SwiftUI
             if env["NARU_SCRUB"] == "1" {
                 // First scrub within a GOP / file, then force file changes.
                 // Each round ends at a known non-integer position.
-                for span in [end > 8 ? min(end / 2, 55) : end, end] {
+                let repeats=min(20,max(1,Int(env["NARU_SCRUB_REPEATS"] ?? "") ?? 1))
+                for span in Array(repeating:[end > 8 ? min(end / 2, 55) : end, end],count:repeats).joined() {
                     let plan = clock.drive!.plan
                     let reads = await plan.reads
                     let begin = CACurrentMediaTime()
@@ -460,6 +479,17 @@ import SwiftUI
                         let fraction = span < 60 ? Double(i) / 120 : Double(i * 19 % 113) / 113
                         clock.seek(2 + fraction * (span - 4))
                         try await Task.sleep(for: .milliseconds(8))
+                    }
+                    var cover:NSWindow?
+                    if env["NARU_COVER"] == "1" {
+                        let panel=NSWindow(contentRect:window.frame.insetBy(dx:-5,dy:-5),
+                            styleMask:.borderless,backing:.buffered,defer:false)
+                        panel.backgroundColor = .windowBackgroundColor
+                        panel.isOpaque=true
+                        panel.isReleasedWhenClosed=false
+                        window.addChildWindow(panel,ordered:.above)
+                        cover=panel
+                        try await wait("검사 창 가리기"){!window.occlusionState.contains(.visible)}
                     }
                     let target = span * 0.71831
                     let last = CACurrentMediaTime()
@@ -471,6 +501,10 @@ import SwiftUI
                     try await Task.sleep(for: .milliseconds(150))
                     guard let data = clock.drive, clock.time == target, settled(target, ["Road"]) else {
                         throw DriveFailure("취소한 탐색 결과가 표시되었습니다.")
+                    }
+                    if let cover {
+                        window.removeChildWindow(cover)
+                        cover.orderOut(nil)
                     }
                     try await LoadMetrics.checkPausedFrame(data, key: "Road", time: target)
                 }

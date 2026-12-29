@@ -1,4 +1,5 @@
 import Foundation
+import simd
 
 // Coordinates for the display are forward/right in metres at the device.
 // A radar measurement itself remains relative to the front bumper.
@@ -44,6 +45,16 @@ struct RoadCalibration: Sendable, Equatable {
     }
 }
 
+struct DeviceSpin: Sendable {
+    let ns: Int64
+    let rate: SIMD3<Double>
+    func yaw(_ calibration: RoadCalibration) -> Double {
+        // The calibrated camera frame is forward/right/down. Device motion
+        // must be rotated *back* from the pitched sensor before taking yaw.
+        (RoadLens.rotation(calibration.rotation).transpose * rate).z
+    }
+}
+
 struct EgoMotion: Sendable {
     let ns: Int64
     let velocity, acceleration: Double
@@ -60,6 +71,7 @@ struct PlanningSample: Sendable { let ns:Int64; let e2e:Bool }
 
 struct PerceptionIndex: Sendable {
     var motion = [EgoMotion]()
+    var rotation = [DeviceSpin]()
     var status = [DrivingState]()
     var steering = [SteeringSample]()
     var planning = [PlanningSample]()
@@ -73,6 +85,7 @@ struct PerceptionIndex: Sendable {
     mutating func index(_ models: [ModelSample]) {
         calibration.sort { $0.ns < $1.ns }
         motion.sort { $0.ns < $1.ns }
+        rotation.sort { $0.ns < $1.ns }
         status.sort { $0.ns < $1.ns }
         steering.sort { $0.ns < $1.ns }
         planning.sort { $0.ns < $1.ns }
@@ -95,8 +108,9 @@ struct InferenceFrame: Sendable {
     var calibration: RoadCalibration?
     var roadSensor, wideSensor: Int?
     var matchedFrame = false
-    var ego, trackEgo: EgoMotion?
+    var ego: EgoMotion?
     var traffic = [MovingReturn]()
+    var leadMotion = [Int:Double]()  // rightward m/s, only for validated track associations
     var lighting = RoadLighting()
     var longitudinal: Bool?
     var leadBars = [PlanBar]()
@@ -205,13 +219,27 @@ extension DriveData {
             status:history(\.perception.status,through:displayNS,span:1_300_000_000,date:\.ns),
             steering:history(\.perception.steering,through:displayNS,span:1_000_000_000,date:\.ns),
             now:displayNS)
-        result.tracks=latest(\.perception.returns, at:ns, within:180_000_000, date:\.ns)
-        if let track=result.tracks, !track.targets.isEmpty,
-           let motion=latest(\.perception.motion,at:track.ns,within:100_000_000,date:\.ns), motion.velocity.isFinite {
-            if motion.acceleration.isFinite {result.trackEgo=motion}
-            result.traffic=MovingReturn.candidates(
+        // For an exact camera → model → radar association use the returns
+        // available to that fusion event, not the previous sweep at exposure.
+        // Log-only review still observes the playhead as a strict upper bound.
+        let sweepNS = result.matchedFrame ? (result.radar?.ns ?? ns) : ns
+        result.tracks=latest(\.perception.returns, at:sweepNS, within:180_000_000, date:\.ns)
+        if let track=result.tracks, !track.targets.isEmpty {
+            func speed(at t:Int64) -> Double? {
+                latest(\.perception.motion,at:t,within:100_000_000,date:\.ns)?.velocity
+            }
+            let turns=history(\.perception.rotation,through:track.ns,span:1_000_000_000,date:\.ns).map { spin -> EgoTurn in
+                let calibration=latest(\.perception.calibration,at:spin.ns,within:2_000_000_000,date:\.ns)
+                let yaw=calibration.flatMap { $0.valid ? spin.yaw($0) : nil }
+                return EgoTurn(ns:spin.ns,velocity:speed(at:spin.ns) ?? .nan,yaw:yaw ?? .nan)
+            }
+            let traffic=RadarTraffic(
                 history:history(\.perception.returns,through:track.ns,span:900_000_000,date:\.ns),
-                egoSpeed:motion.velocity,excluding:result.selected)
+                egoSpeed:speed(at:),excluding:result.selected,turns:turns)
+            result.traffic=traffic.others
+            if let radar=result.radar, abs(radar.ns-track.ns)<=180_000_000 {
+                result.leadMotion=traffic.leadMotion
+            }
         }
         if result.longitudinal==true, let model=result.model, result.radar != nil,
            result.lighting.available || result.ego?.braking == true {

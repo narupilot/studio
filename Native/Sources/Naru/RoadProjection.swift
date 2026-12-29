@@ -15,7 +15,7 @@ enum RoadSource: String, Codable, CaseIterable {
 
 enum InferenceLayer: String, Codable, CaseIterable {
     case path, lanes, edges, stop, leadBars, primary, secondary, traffic, forecasts, relativeAcceleration
-    case projections, predictions, tracks, labels, grid
+    case movement, projections, predictions, tracks, labels, grid
     var title: String {
         switch self {
         case .path: return "예측 경로"
@@ -25,10 +25,11 @@ enum InferenceLayer: String, Codable, CaseIterable {
         case .leadBars: return "순정 선행차 막대"
         case .primary: return "주 선행차"
         case .traffic: return "주변 이동체 추정"
-        case .forecasts: return "주변 차량 예상 경로"
+        case .forecasts: return "선행차 모델 경로"
+        case .movement: return "진행 방향과 가감속"
         case .relativeAcceleration: return "상대가속도"
         case .secondary: return "다른 선행차"
-        case .projections: return "직진 추정 경로 · 최대 2초"
+        case .projections: return "레이더 추정 경로 · 최대 2초"
         case .predictions: return "시점별 모델 예측"
         case .tracks: return "레이더 반사점"
         case .labels: return "거리와 확률"
@@ -41,7 +42,7 @@ struct InferenceSettings: Codable, Equatable {
     var source: RoadSource = .diagram
     var distance = 40
     // Raw returns and the multiple time-offset hypotheses are not cars.
-    var layers: Set<InferenceLayer> = Set(InferenceLayer.allCases).subtracting([.predictions,.tracks,.projections])
+    var layers: Set<InferenceLayer> = Set(InferenceLayer.allCases).subtracting([.predictions,.tracks])
     var showWhileInactive = false
     static let camera = Self(source:.blend,distance:30)
     static let ranges = [10, 15, 20, 30, 40, 60, 100, 150, 200]

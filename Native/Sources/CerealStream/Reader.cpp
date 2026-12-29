@@ -168,6 +168,8 @@ struct NaruLog {
             sink.model(sink.context, t, -1, -1);
         else if (sink.motion && event.which() == Event::CAR_STATE)
             sink.motion(sink.context, t, NAN, NAN, 0);
+        else if (sink.spin && event.which() == Event::DEVICE_MOTION)
+            sink.spin(sink.context, t, NAN, NAN, NAN);
         else if (sink.status && event.which() == Event::SELFDRIVE_STATE)
             sink.status(sink.context, t, -1, 0);
         else if (sink.torque && event.which() == Event::CAR_OUTPUT)
@@ -235,6 +237,16 @@ struct NaruLog {
                 if (car.getCanValid())
                     sink.motion(ctx, t, car.getVEgo(), car.getAEgo(), car.getBrakePressed());
                 else sink.motion(ctx, t, NAN, NAN, 0);
+                break;
+            }
+            case Event::DEVICE_MOTION: {
+                if (!sink.spin) break;
+                auto motion = event.getDeviceMotion();
+                auto rate = motion.getAngularVelocityDevice();
+                if (motion.getInputsOK() && motion.getSensorsOK() && rate.getValid() &&
+                    rate.getZStd() >= 0 && rate.getZStd() <= 0.05f) {
+                    sink.spin(ctx, t, rate.getX(), rate.getY(), rate.getZ());
+                } else sink.spin(ctx, t, NAN, NAN, NAN);
                 break;
             }
             case Event::CAR_OUTPUT:

@@ -35,7 +35,7 @@ AVAssetReader로 읽는 MP4 세 개가 동시에 첫 프레임을 기다릴 때,
 
 재생과 Studio 미리보기는 동기식 영상 읽기 전에 호출자를 일시 중단한다. MediaWorkers가 Swift 작업을 독립된 스레드 최대 네 개에서 실행한다. 시각표를 읽는 독립 영상, 현재 프레임, 선행 프레임에 같은 제한을 적용한다. 갤러리 썸네일과 내보내기는 각각 한 스레드를 별도로 사용한다. 내보내기와 썸네일이 재생 스레드를 차지하지 않는다. 작업이 없는 스레드는 10초 후 종료한다. 취소는 기존 Swift 작업에 전달하며 읽기 전후에 다시 확인한다. 운영체제의 동기식 표본 읽기가 이미 시작된 경우 반환되기 전까지는 강제로 중단하지 않는다.
 
-RouteClock은 Core Media의 호스트 시계에 기준 시각과 배속을 함께 설정한다. 모든 영상 레이어의 [controlTimebase](https://developer.apple.com/documentation/avfoundation/avsamplebufferdisplaylayer/controltimebase)가 이 시계를 공유한다. 현재 촬영 시각과 다음 촬영 시각의 중간을 표시 전환점으로 삼는다. 같은 연속 구간에 존재하는 최대 네 프레임만 앞서 제출한다. 렌더러가 바쁠 때는 순서를 유지하면서 다음 갱신에 재시도한다. 탐색과 일시정지, 반복 점프에서는 이전에 예약한 프레임을 무효화한다. 연속 탐색 중 카메라마다 진행 중인 직접 요청은 하나이며 오래된 요청이 종료될 때 가장 최근 위치를 다시 읽는다.
+RouteClock은 Core Media의 호스트 시계에 기준 시각과 배속을 함께 설정한다. 모든 영상 레이어의 [controlTimebase](https://developer.apple.com/documentation/avfoundation/avsamplebufferdisplaylayer/controltimebase)가 이 시계를 공유한다. 현재 촬영 시각과 다음 촬영 시각의 중간을 표시 전환점으로 삼는다. 같은 연속 구간에 존재하는 최대 네 프레임만 앞서 제출한다. 렌더러가 바쁠 때는 순서를 유지하면서 다음 갱신에 재시도한다. 탐색과 일시정지, 반복 점프에서는 이전에 예약한 프레임을 무효화한다. 일시정지 중에는 선택한 원본 프레임을 멈춘 시계의 탐색 시각에 제출한다. 원본 촬영 시각과 파일의 PTS는 바꾸지 않는다. 연속 탐색 중 카메라마다 진행 중인 직접 요청은 하나이며 오래된 요청이 종료될 때 가장 최근 위치를 다시 읽는다.
 
 창은 시스템 도구 막대와 분할 뷰를 유지하고, 작업공간 변경 시 새 열의 크기를 먼저 적용한다. 숨긴 속성 패널은 시각을 구독하지 않는다. 재생 막대의 숫자 필드와 재생선은 화면 전체의 배치와 별도로 갱신한다. 공간이 좁을 때는 확대와 마커 편집을 더보기 메뉴에서 사용할 수 있다.
 
@@ -61,7 +61,7 @@ swift build -c release -Xswiftc -DDEBUG
 NARU_ACTIVE=1 NARU_WIDTH=1280 NARU_HEIGHT=778 NARU_CHECK_SEEK=1 NARU_SCRUB=1 NARU_PLAY_SECONDS=30 .build/release/Naru --measure-open
 ```
 
-측정용 최적화 빌드에는 검사 명령이 포함된다. 이 바이너리를 배포하지 않는다. 공식 패키지는 별도로 `bash bundle.sh`로 다시 빌드한다. 측정 명령은 별도의 임시 카탈로그를 사용한다. 새로운 NARU_CACHE_DIR와 같은 디렉터리 재사용을 비교한다. OS 파일 캐시를 강제로 비우지 않는다. NARU_SCRUB=1과 NARU_CHECK_SEEK=1을 함께 사용하면 긴 8비트 HEVC 주행에서 두 차례 연속 탐색 후 정지한 렌더러의 NV12 가시 영역을 별도 디코더의 같은 순번과 비교한다. NARU_MULTI=1은 Road·Wide·Driver가 있는 주행에서만 사용한다. NARU_STUDIO=1은 Studio 재생을 측정한다. NARU_PUBLIC_REPLAY=1은 아래 공개 주행의 첫 로그에 대한 대조값을 적용하므로 사용자의 다른 주행에는 지정하지 않는다.
+측정용 최적화 빌드에는 검사 명령이 포함된다. 이 바이너리를 배포하지 않는다. 공식 패키지는 별도로 `bash bundle.sh`로 다시 빌드한다. 측정 명령은 별도의 임시 카탈로그를 사용한다. 새로운 NARU_CACHE_DIR와 같은 디렉터리 재사용을 비교한다. OS 파일 캐시를 강제로 비우지 않는다. NARU_SCRUB=1과 NARU_CHECK_SEEK=1을 함께 사용하면 긴 8비트 HEVC 주행에서 두 차례 연속 탐색 후 렌더러에 제출한 프레임과 실제 보이는 창에 정지한 프레임의 NV12 가시 영역을 별도 디코더의 같은 순번과 비교한다. NARU_SCRUB_REPEATS는 1~20회로 반복 횟수를 정한다. NARU_COVER=1은 같은 앱의 불투명한 창으로 가린 채 마지막 탐색을 수행한 뒤 가림을 해제하고 검사한다. 검사 창이 계속 가려진 경우 성공으로 처리하지 않는다. NARU_MULTI=1은 Road·Wide·Driver가 있는 주행에서만 사용한다. NARU_STUDIO=1은 Studio 재생을 측정한다. NARU_PUBLIC_REPLAY=1은 아래 공개 주행의 첫 로그에 대한 대조값을 적용하므로 사용자의 다른 주행에는 지정하지 않는다.
 
 ### 실제 앱 내보내기 메모리 측정
 

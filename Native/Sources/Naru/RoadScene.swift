@@ -146,8 +146,12 @@ private struct RoadOverlay {
         let attrs:[NSAttributedString.Key:Any]=[
             .init(kCTFontAttributeName as String):small ? Self.small : Self.font,
             .init(kCTForegroundColorAttributeName as String):color]
-        let line=CTLineCreateWithAttributedString(NSAttributedString(string:text,attributes:attrs))
-        let w=ceil(CTLineGetTypographicBounds(line,nil,nil,nil))+9, h=small ? 15.0:18.0
+        let lines=text.split(separator:"\n").map {
+            CTLineCreateWithAttributedString(NSAttributedString(string:String($0),attributes:attrs))
+        }
+        guard let widest=lines.map({CTLineGetTypographicBounds($0,nil,nil,nil)}).max() else {return}
+        let pitch=small ? 12.0:14.0
+        let w=ceil(widest)+9, h=(small ? 15.0:18.0)+Double(lines.count-1)*pitch
         let room=area.insetBy(dx:2,dy:2)
         guard room.width>=w,room.height>=h else {return}
         let lhs=point.x-w-inset, rhs=point.x+inset
@@ -165,9 +169,13 @@ private struct RoadOverlay {
                 ctx.setFillColor(Self.shadow)
                 ctx.addPath(CGPath(roundedRect:r,cornerWidth:3,cornerHeight:3,transform:nil)); ctx.fillPath()
                 ctx.saveGState()
-                ctx.translateBy(x:r.minX+4.5,y:r.midY+(small ? 3 : 4))
-                ctx.scaleBy(x:1,y:-1); ctx.textMatrix = .identity;ctx.textPosition = .zero
-                CTLineDraw(line,ctx); ctx.restoreGState()
+                ctx.translateBy(x:r.minX+4.5,y:r.minY+(small ? 10.5:13))
+                ctx.scaleBy(x:1,y:-1);ctx.textMatrix = .identity
+                for (index,line) in lines.enumerated() {
+                    ctx.textPosition=CGPoint(x:0,y:-Double(index)*pitch)
+                    CTLineDraw(line,ctx)
+                }
+                ctx.restoreGState()
                 occupied.append(r.insetBy(dx:-1,dy:-1)); return
             }
         }
@@ -235,7 +243,7 @@ private struct RoadOverlay {
         for vehicle in vehicles.reversed() {
             guard vehicle.estimated ? layers.contains(.projections) : layers.contains(.forecasts) else {continue}
             if let slot=vehicle.modelSlot {displayed.insert(slot)}
-            brush.ribbon(vehicle.path,limit:100,longitudinal:true,visibility:vehicle.candidate ? 0.55:1,
+            brush.ribbon(vehicle.path,limit:plane.distance,longitudinal:true,visibility:vehicle.candidate ? 0.8:1,
                          vehicle:true,estimated:vehicle.estimated)
         }
         if layers.contains(.tracks) {
@@ -246,17 +254,15 @@ private struct RoadOverlay {
             }
             stroke(points,color:CGColor(gray:0.95,alpha:0.86),width:1.1)
         }
-        let visible=vehicles.map{($0,VehicleGlyph($0.target,plane:plane))}.filter{area.contains($0.1.point)}
+        let visible=vehicles.map{($0,VehicleGlyph($0.target,plane:plane,
+            course:layers.contains(.movement) ? $0.course:nil,acceleration:$0.acceleration))}
+            .filter{area.contains($0.1.point)}
         for (_,glyph) in visible {occupied.append(glyph.footprint)}
         for (vehicle,glyph) in visible {
-            var text=[String]()
-            if layers.contains(.labels) {text.append(String(format:"%.1f m",vehicle.target.distance))}
-            if layers.contains(.relativeAcceleration),let delta=vehicle.relativeAcceleration {
-                text.append(String(format:"Δa %+.1f m/s²",abs(delta)<0.05 ? 0:delta))
-            }
-            if !text.isEmpty {
-                label(glyph.badge+" "+text.joined(separator:"  "),point:glyph.point,color:glyph.color,
-                      small:vehicle.candidate,left:glyph.point.x<area.midX,inset:glyph.width*0.6+5)
+            let rows=vehicle.caption(layers)
+            if !rows.isEmpty {
+                label(glyph.badge+" "+rows.joined(separator:"\n"),point:glyph.point,color:glyph.color,
+                      small:vehicle.candidate,left:glyph.point.x<area.midX,inset:max(glyph.point.x-glyph.footprint.minX,glyph.footprint.maxX-glyph.point.x)+4)
             }
         }
         if layers.contains(.predictions) {predictions(frame.model?.leads ?? [],brush:brush,displayed:displayed)}

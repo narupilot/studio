@@ -246,14 +246,15 @@ private struct Presentation: @unchecked Sendable {
             }
         }
         let key=source, decoder=media
-        // A held movie picture can start much earlier than the paused
-        // playhead. Present it immediately instead of submitting a late PTS.
-        let timed = clock.mediaTimebase != nil && (clock.playing || !stamp.usesMovieTime)
+        // A frozen media clock needs a sample at the exact seek time, even
+        // for a held frame. DisplayImmediately conflicts with controlTimebase.
+        let timed = clock.mediaTimebase != nil
+        let presentationTime = clock.playing ? min(time,stamp.t):time
         let requestEpoch = clock.discontinuity
         let work=Task.detached(priority:.userInitiated) { () throws -> Presentation? in
             guard let buffer=try await decoder.pixelBuffer(key,at:stamp.t) else{return nil}
             try Task.checkCancellation()
-            return try Presentation(buffer,at:min(time,stamp.t),timed:timed)
+            return try Presentation(buffer,at:presentationTime,timed:timed)
         }
         worker=work
         Task { [weak self] in
@@ -288,6 +289,7 @@ private struct Presentation: @unchecked Sendable {
         if !wasScheduled {
             renderer.enqueue(frame.buffer)
             #if DEBUG
+            LoadMetrics.verifyRequest(source,stamp:stamp,buffer:frame.buffer)
             LoadMetrics.submit(source,stamp:stamp,now:clock.time)
             #endif
         }
@@ -354,6 +356,7 @@ private struct Presentation: @unchecked Sendable {
             renderer.enqueue(frame.buffer)
             scheduled.insert(stamp)
             #if DEBUG
+            LoadMetrics.verifyRequest(source,stamp:stamp,buffer:frame.buffer)
             LoadMetrics.submit(source,stamp:stamp,now:clock.time)
             #endif
         }

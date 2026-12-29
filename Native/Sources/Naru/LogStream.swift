@@ -165,6 +165,11 @@ final class LogStream {
                 stream.perception.motion.append(EgoMotion(ns:ns,velocity:Double(velocity),
                     acceleration:Double(acceleration),braking:brake != 0))
             }
+            output.spin = { ctx, ns, x, y, z in
+                let stream=LogStream.owner(ctx)
+                guard stream.perception.rotation.count < 64_000 else {stream.overflow=true;return}
+                stream.perception.rotation.append(DeviceSpin(ns:ns,rate:SIMD3(Double(x),Double(y),Double(z))))
+            }
             output.status = { ctx, ns, state, available in
                 let stream=LogStream.owner(ctx)
                 guard stream.perception.status.count < 64_000 else {stream.overflow=true; return}

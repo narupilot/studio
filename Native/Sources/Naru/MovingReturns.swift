@@ -6,13 +6,19 @@ import Foundation
 struct MovingReturn: Sendable {
     let target: RadarTarget
     let velocity: Double
-    let relativeAcceleration: Double?
+    let relativeAcceleration, acceleration: Double?
+    let rightSpeed: Double?
+}
 
-    static func candidates(history: [RadarSample], egoSpeed: Double,
-                           excluding: [RadarTarget]) -> [MovingReturn] {
-        guard egoSpeed.isFinite, egoSpeed >= 0, egoSpeed <= 70,
-              let latest = history.last, latest.ns >= 0,
-              latest.targets.count <= 512 else { return [] }
+struct RadarTraffic: Sendable {
+    var others=[MovingReturn]()
+    var leadMotion=[Int:Double]()
+
+    init(history: [RadarSample], egoSpeed: (Int64) -> Double?,
+         excluding: [RadarTarget], turns: [EgoTurn]=[]) {
+        guard let latest = history.last, latest.ns >= 0,
+              let speed=egoSpeed(latest.ns),(0...70).contains(speed),
+              latest.targets.count <= 512 else { return }
 
         // Work only within the most recent second. A broken or repeated clock
         // terminates the history, as does a large gap in radar publication.
@@ -27,7 +33,7 @@ struct MovingReturn: Sendable {
             frames.append(frame)
             previous = frame.ns
         }
-        guard frames.count >= 5 else { return [] }
+        guard frames.count >= 5 else { return }
 
         // A duplicate ID in any frame is ambiguous. Never bridge missing IDs.
         var maps = [[UInt64: RadarTarget]]()
@@ -58,10 +64,12 @@ struct MovingReturn: Sendable {
             }
         }
 
+        let poses=EgoTurn.align(frames,using:turns)
+        let speeds=frames.map{egoSpeed($0.ns)}
         var results = [MovingReturn]()
         for (id, current) in maps[0] {
-            guard usable(current), !overlapsSelection(current) else { continue }
-            let velocity = egoSpeed + Double(current.speed)
+            guard usable(current) else { continue }
+            let velocity = speed + Double(current.speed)
             // Static reflectors move backwards at approximately ego speed.
             guard velocity >= 2.5, velocity <= 55 else { continue }
 
@@ -87,28 +95,38 @@ struct MovingReturn: Sendable {
             guard observations.count >= 5, let first = observations.last,
                   -first.time >= 0.45 else { continue }
 
-            // Least-squares slope of relative speed. The fit also provides a
-            // consistency check against a persistent but noisy reflector.
-            let n = Double(observations.count)
-            let mt = observations.reduce(0) { $0 + $1.time } / n
-            let mv = observations.reduce(0) { $0 + Double($1.target.speed) } / n
-            let denom = observations.reduce(0) { $0 + pow($1.time - mt, 2) }
-            guard denom > 1e-6 else { continue }
-            let slope = observations.reduce(0) {
-                $0 + ($1.time - mt) * (Double($1.target.speed) - mv)
-            } / denom
-            guard slope.isFinite, abs(slope) <= 8 else { continue }
-            let error = sqrt(observations.reduce(0) {
-                let residual = Double($1.target.speed) - (mv + slope * ($1.time - mt))
-                return $0 + residual * residual
-            } / n)
-            guard error <= 1 else { continue }
-            // A longer, clean fit is required before displaying acceleration.
-            let acceleration: Double? = -first.time >= 0.65 && error <= 0.6 ? slope : nil
-            results.append(MovingReturn(target: current, velocity: velocity,
-                                        relativeAcceleration: acceleration))
+            let count=observations.count
+            let relative=TrackFit(observations,count:count){_,p in Double(p.speed)}
+            guard let relative,abs(relative.slope)<=8,relative.rms<=1 else {continue}
+            let lateral=TrackFit(observations,count:min(poses.count,count)){i,p in
+                poses[i].lateralPosition(p)
+            }
+            let rightSpeed=lateral.flatMap {
+                $0.rms<=0.22 && $0.peak<=0.55 && abs($0.slope)<=min(5,velocity*0.55) ? $0.slope:nil
+            }
+            if overlapsSelection(current) {
+                // Never transfer a heading by proximity or by slot alone.
+                if let rightSpeed, let selection=excluding.first(where:{$0.track==id}),
+                   abs(current.distance-selection.distance)<2,
+                   abs(current.speed-selection.speed)<2,
+                   abs(current.left-selection.left)<0.8 {
+                    leadMotion[selection.slot]=rightSpeed
+                }
+                continue
+            }
+            var aRel:Double?,absolute:Double?
+            if -first.time>=0.65 && relative.rms<=0.6 {
+                aRel=relative.slope
+                let fit=TrackFit(observations,count:count) {i,p in
+                    guard let ego=speeds[i],(0...70).contains(ego) else {return nil}
+                    return ego+Double(p.speed)
+                }
+                if let fit, fit.rms<=0.6,abs(fit.slope)<=15 {absolute=fit.slope}
+            }
+            results.append(MovingReturn(target:current,velocity:velocity,relativeAcceleration:aRel,
+                                        acceleration:absolute,rightSpeed:rightSpeed))
         }
-        return Array(results.sorted {
+        others=Array(results.sorted {
             if $0.target.distance != $1.target.distance { return $0.target.distance < $1.target.distance }
             return ($0.target.track ?? 0) < ($1.target.track ?? 0)
         }.prefix(12))

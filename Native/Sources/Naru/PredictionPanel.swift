@@ -6,7 +6,7 @@ struct InferenceControls: View {
     var body: some View {
         VStack(alignment:.leading,spacing:8) {
             ForEach(InferenceLayer.allCases,id:\.self) { layer in
-                if layer == .primary || layer == .projections { Divider() }
+                if layer == .primary || layer == .predictions { Divider() }
                 Toggle(isOn:Binding(get:{settings.layers.contains(layer)},set:{ enabled in
                     if enabled {settings.layers.insert(layer)} else {settings.layers.remove(layer)}
                 })) {
@@ -18,11 +18,12 @@ struct InferenceControls: View {
                         case .secondary: Text("2").accessibilityHidden(true)
                         case .traffic: Text("R?").accessibilityHidden(true)
                         case .relativeAcceleration: Text("Δa  m/s²").accessibilityHidden(true)
+                        case .movement: Image(systemName:"location.north.fill").accessibilityHidden(true)
                         case .tracks: Text("○").accessibilityHidden(true)
                         case .predictions: Text("M1…").accessibilityHidden(true)
                         default: EmptyView()
                         }
-                    }
+                    }.contentShape(Rectangle())
                 }.toggleStyle(.checkbox).accessibilityIdentifier("inference."+layer.rawValue).reviewControl("inference."+layer.rawValue)
             }
             Divider()
@@ -45,7 +46,7 @@ struct InferenceInspector: View {
             ForEach(RoadSource.allCases,id:\.self){ Text($0.title).tag($0) }
         }
         InferenceControls(settings:$settings)
-        Text("P와 2는 선행차, R?는 레이더로 추정한 이동체입니다. Δa는 자차 대비 가속도입니다. 점선 테두리는 2초 이내의 직진 추정, M은 같은 차량일 수도 있는 모델 예측입니다.")
+        Text("P와 2는 선행차, R?는 미분류 이동체입니다. 화살표는 진행 방향, 녹색과 빨간색은 해당 차량의 가속과 감속입니다. Δa는 자차 대비 가속도입니다. 점선은 레이더 추정, M은 모델 가설입니다.")
             .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
         if settings.source != .diagram {
             Text("전방 노면을 평면으로 펼칩니다. 카메라 밖은 비어 있고, 차량 등 높이가 있는 물체와 광각 가장자리는 늘어질 수 있습니다.")

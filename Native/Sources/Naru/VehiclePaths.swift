@@ -69,30 +69,55 @@ struct VehiclePath {
     var estimated:Bool { modelSlot == nil }
     var candidate:Bool {target.slot==0}
 
-    init(target:RadarTarget, relative:Double?, velocity:Double?, acceleration:Double?, prediction:LeadPrediction?) {
+    // Course of travel in the calibrated plane, not the vehicle's body yaw.
+    // A positive angle points to screen right. A missing course has no arrow.
+    let course: Double?
+    let acceleration: Double?
+
+    init(target:RadarTarget, relative:Double?, velocity:Double?, acceleration:Double?,
+         rightSpeed:Double?, prediction:LeadPrediction?) {
         self.target=target
         relativeAcceleration=relative.flatMap{$0.isFinite ? $0:nil}
+        let measured=acceleration.flatMap{abs($0)<=15 ? $0:nil}
         if let prediction {
             let points=prediction.vertices
             if points.count>=2 {
                 path=points
                 modelSlot=prediction.slot
+                let dx=points[1].x-points[0].x,dy=points[1].y-points[0].y
+                course=dx>=0.25 && abs(dy)<=dx ? atan2(dy,dx):nil
+                self.acceleration=points[0].acceleration ?? measured
                 return
             }
         }
         modelSlot=nil
-        // Bounded constant-heading projection. No lateral/heading measurement
-        // is provided by a RadarPoint. Stop the extrapolation at zero speed.
-        guard let velocity,velocity.isFinite,velocity>=0,velocity<=85,
-              let acceleration,acceleration.isFinite,abs(acceleration)<=15,
-              velocity>0 || acceleration>0 else {path=[];return}
-        let horizon=acceleration<0 ? min(2,velocity / -acceleration) : 2
-        guard horizon>0 else {path=[];return}
+        self.acceleration=measured
+        // Use absolute longitudinal velocity, never closing speed. Only a
+        // continuous, ego-motion compensated track can supply lateral speed.
+        guard let velocity, velocity>=2.5,velocity<=85,
+              let rightSpeed,abs(rightSpeed)<=min(5,velocity*0.55) else {
+            course=nil;path=[];return
+        }
+        course=atan2(rightSpeed,velocity)
+        guard let a=measured else {path=[];return}
+        let horizon=a<0 ? min(2,velocity / -a) : 2
+        let slope=rightSpeed/velocity
         path=(0...8).map { i in
             let t=Double(i)*horizon/8
-            return RoadVertex(target.forward+velocity*t+0.5*acceleration*t*t,target.right,acceleration)
+            let dx=velocity*t+0.5*a*t*t
+            return RoadVertex(target.forward+dx,target.right+dx*slope,a)
         }
     }
+
+    func caption(_ layers:Set<InferenceLayer>) -> [String] {
+        var text=[String]()
+        if layers.contains(.labels) {text.append(String(format:"%.1f m",target.distance))}
+        if layers.contains(.relativeAcceleration),let delta=relativeAcceleration {
+            text.append(String(format:"Δa %+.1f m/s²",abs(delta)<0.05 ? 0:delta))
+        }
+        return text
+    }
+
 }
 
 extension InferenceFrame {
@@ -115,13 +140,12 @@ extension InferenceFrame {
         for target in selected where layers.contains(target.primary ? .primary:.secondary) {
             let relative=target.acceleration.flatMap{ a in ego.map{a-$0.acceleration} }
             vehicles.append(VehiclePath(target:target,relative:relative,velocity:target.velocity,
-                acceleration:target.acceleration,prediction:prediction(for:target)))
+                acceleration:target.acceleration,rightSpeed:leadMotion[target.slot],prediction:prediction(for:target)))
         }
         if layers.contains(.traffic) {
             for candidate in traffic {
-                let absolute=candidate.relativeAcceleration.flatMap { slope in trackEgo.map{slope+$0.acceleration} }
                 vehicles.append(VehiclePath(target:candidate.target,relative:candidate.relativeAcceleration,
-                    velocity:candidate.velocity,acceleration:absolute,prediction:nil))
+                    velocity:candidate.velocity,acceleration:candidate.acceleration,rightSpeed:candidate.rightSpeed,prediction:nil))
             }
         }
         return vehicles
